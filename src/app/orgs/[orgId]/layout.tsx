@@ -67,7 +67,7 @@ export default async function OrgLayout({ children, params }: { children: React.
               title: "応募フォーム",
               items: editor
                 ? [
-                    { href: `${base}/forms`, label: "取り込み・連携" },
+                    { href: `${base}/forms`, label: "フォーム・取り込み" },
                     { href: `${base}/review`, label: "確認待ちの回答" },
                   ]
                 : [],

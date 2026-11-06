@@ -9,6 +9,10 @@ import { CsvImporter } from "@/components/CsvImporter";
 import { ConnectorPanel, CONNECTOR_LABEL } from "@/components/ConnectorPanel";
 import { googleConfigured } from "@/lib/google";
 import { AutoRefresh } from "@/components/AutoRefresh";
+import { PublicFormBuilder } from "@/components/PublicFormBuilder";
+import { StatusBadge } from "@/components/ui";
+import { fmtDateTime } from "@/lib/format";
+import type { Question } from "@/lib/publicForm";
 import { deleteConnection, rotateSecret, updateConnection } from "../actions";
 
 export default async function ConnectionPage({ params, searchParams }: {
@@ -23,9 +27,17 @@ export default async function ConnectionPage({ params, searchParams }: {
   const [{ data: events }, { data: tags }, { data: cfs }] = await Promise.all([
     supabase.from("events").select("id, title").eq("organization_id", orgId).order("starts_at", { ascending: false }).limit(100),
     supabase.from("tags").select("id, name").eq("organization_id", orgId).order("name"),
-    supabase.from("custom_field_definitions").select("key, label").eq("organization_id", orgId).eq("entity", "person").eq("archived", false).order("position"),
+    supabase.from("custom_field_definitions").select("key, label, field_type, options").eq("organization_id", orgId).eq("entity", "person").eq("archived", false).order("position"),
   ]);
   const mapping = (c.field_mapping ?? {}) as Record<string, string>;
+  const hosted = c.kind === "hosted";
+  const [{ data: pf }, { data: responses, count: responseCount }] = hosted
+    ? await Promise.all([
+        supabase.from("public_forms").select("*").eq("organization_id", orgId).eq("connection_id", connId).maybeSingle(),
+        supabase.from("form_submissions").select("id, raw, status, person_id, received_at", { count: "exact" }).eq("organization_id", orgId).eq("connection_id", connId).order("received_at", { ascending: false }).limit(50),
+      ])
+    : [{ data: null }, { data: null, count: null }];
+  const nameLabel = ((pf?.questions ?? []) as Question[]).find((q) => q.target === "full_name")?.label;
   const isConnector = ["google_forms", "google_sheets", "typeform", "tally"].includes(c.kind);
   const { data: connStatus } = isConnector ? await supabase.rpc("connector_status", { conn: connId }) : { data: null };
   // 外部から読み込んだ項目名のうち、まだ対応表にないもの（選べるように一覧に出す）
@@ -59,6 +71,39 @@ export default async function ConnectionPage({ params, searchParams }: {
         <ConnectorPanel orgId={orgId} c={c as never} status={connStatus as never} admin={admin} googleReady={googleConfigured()} />
       )}
 
+      {hosted && pf && (
+        <>
+          <PublicFormBuilder orgId={orgId} connId={connId} admin={admin} url={`${env.appUrl}/f/${pf.slug}`} published={pf.is_published}
+            customFields={(cfs ?? []) as { key: string; label: string; field_type: string; options: string[] }[]}
+            initial={{ title: pf.title, description: pf.description, questions: pf.questions as Question[], privacy_note: pf.privacy_note, success_message: pf.success_message, closes_at: pf.closes_at, max_responses: pf.max_responses }} />
+          <div className="card">
+            <div className="spread">
+              <h2 style={{ margin: 0 }}>届いた回答（{responseCount ?? 0}件）</h2>
+              <Link href={`/orgs/${orgId}/review`} className="small">確認待ちの回答を見る</Link>
+            </div>
+            <p className="small muted">回答は1分ほどで人物に登録されます。同じ人か判断がつかない回答は「確認待ち」に入ります。</p>
+            <div className="table-wrap">
+              <table>
+                <thead><tr><th>受信日時</th><th>氏名</th><th>状態</th></tr></thead>
+                <tbody>
+                  {!responses?.length && <tr><td colSpan={3} className="muted">まだ回答はありません。</td></tr>}
+                  {(responses ?? []).map((r) => {
+                    const name = (nameLabel && (r.raw as Record<string, string>)[nameLabel]) || "—";
+                    return (
+                      <tr key={r.id}>
+                        <td className="small">{fmtDateTime(r.received_at)}</td>
+                        <td>{r.person_id ? <Link href={`/orgs/${orgId}/people/${r.person_id}`}>{name}</Link> : name}</td>
+                        <td><StatusBadge status={r.status} /></td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </>
+      )}
+
       {c.kind === "csv" && <CsvImporter orgId={orgId} connId={connId} savedMapping={mapping} canEditMapping={admin} customFields={cfs ?? []} />}
 
       {c.kind === "webhook" && (
@@ -80,11 +125,11 @@ Content-Type: application/json
 
       <form action={updateConnection} className="card">
         {hidden}
-        <h2 style={{ marginTop: 0 }}>設定と項目対応</h2>
+        <h2 style={{ marginTop: 0 }}>{hosted ? "管理用の設定" : "設定と項目対応"}</h2>
         {!admin && <p className="notice notice-info small">設定の変更は管理者のみ行えます。</p>}
         <fieldset disabled={!admin} style={{ border: 0, padding: 0, margin: 0 }}>
           <div className="row" style={{ alignItems: "flex-end" }}>
-            <label className="inline-field" style={{ flex: 1 }}>名前<input name="name" defaultValue={c.name} required /></label>
+            <label className="inline-field" style={{ flex: 1 }}>{hosted ? "管理用の名前（回答者には見えません）" : "名前"}<input name="name" defaultValue={c.name} required /></label>
             <div className="inline-field" style={{ flex: 1 }}>
               <label>申込先イベント（回答を「申込」として登録）</label>
               <select name="event_id" defaultValue={c.event_id ?? ""} aria-label="申込先イベント">
@@ -92,7 +137,7 @@ Content-Type: application/json
                 {(events ?? []).map((e) => <option key={e.id} value={e.id}>{e.title}</option>)}
               </select>
             </div>
-            <label className="row" style={{ margin: 0 }}><input type="checkbox" name="is_active" defaultChecked={c.is_active} />有効</label>
+            {!hosted && <label className="row" style={{ margin: 0 }}><input type="checkbox" name="is_active" defaultChecked={c.is_active} />有効</label>}
           </div>
           {tags && tags.length > 0 && (
             <div className="field" style={{ marginTop: 10 }}>
@@ -106,6 +151,7 @@ Content-Type: application/json
               </div>
             </div>
           )}
+          {!hosted && <>
           <h3>フォーム項目 → 共通項目</h3>
           <div className="table-wrap">
             <table>
@@ -143,6 +189,7 @@ Content-Type: application/json
               </tbody>
             </table>
           </div>
+          </>}
           <button style={{ marginTop: 10 }}>保存</button>
         </fieldset>
       </form>

@@ -2,8 +2,8 @@
 // 【要記入】の箇所は運営者が埋める。公開前に専門家（弁護士等）の確認を受けること。
 // 規約の内容を変えたら TERMS_VERSION を上げる（ログイン中のスタッフに再同意を求める）。
 
-export const TERMS_VERSION = "2026-10-25";
-export const TERMS_EFFECTIVE = "2026年10月25日";
+export const TERMS_VERSION = "2026-11-06";
+export const TERMS_EFFECTIVE = "2026年11月6日";
 
 export const OPERATOR = {
   name: "【要記入：事業者の氏名または名称】",

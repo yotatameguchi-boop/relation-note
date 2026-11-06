@@ -3,6 +3,7 @@ import { fmtDateTime } from "@/lib/format";
 import { issueSigningSecret, reprocessConnection, requestConnectorSync, saveConnectorSource, setConnectorSync } from "@/app/orgs/[orgId]/forms/actions";
 
 export const CONNECTOR_LABEL: Record<string, string> = {
+  hosted: "申し込みフォーム（公開URL）",
   csv: "CSV取り込み",
   webhook: "汎用の自動連携（Webhook）",
   google_forms: "Google フォーム（自動取得）",

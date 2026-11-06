@@ -7,6 +7,13 @@ import { toMessage } from "@/lib/errors";
 export async function createConnection(fd: FormData) {
   const orgId = String(fd.get("orgId"));
   const supabase = await createClient();
+  if (fd.get("kind") === "hosted") {
+    const { data: id, error } = await supabase.rpc("create_public_form", {
+      org: orgId, p_name: String(fd.get("name") ?? "").trim(), p_event: String(fd.get("event_id") ?? "") || null,
+    });
+    if (error) redirect(`/orgs/${orgId}/forms?error=${encodeURIComponent(toMessage(error))}`);
+    redirect(`/orgs/${orgId}/forms/${id}`);
+  }
   const { data, error } = await supabase.from("form_connections").insert({
     organization_id: orgId,
     name: String(fd.get("name") ?? "").trim(),
@@ -38,18 +45,20 @@ export async function updateConnection(fd: FormData) {
   }
   const newCol = String(fd.get("new_column") ?? "").trim();
   if (newCol) mapping[newCol] = String(fd.get("new_target") ?? "ignore");
+  // 申し込みフォームの項目の対応は質問から自動で決まり、受付の開始・停止は公開ボタンで行う
+  const { data: current } = await supabase.from("form_connections").select("kind").eq("organization_id", orgId).eq("id", connId).maybeSingle();
+  const hosted = current?.kind === "hosted";
   const { error } = await supabase.from("form_connections").update({
     name: String(fd.get("name") ?? "").trim(),
     event_id: String(fd.get("event_id") ?? "") || null,
-    is_active: fd.get("is_active") === "on",
-    field_mapping: mapping,
     default_tag_ids: fd.getAll("default_tag_ids").map(String),
+    ...(hosted ? {} : { is_active: fd.get("is_active") === "on", field_mapping: mapping }),
   }).eq("organization_id", orgId).eq("id", connId);
   const url = `/orgs/${orgId}/forms/${connId}`;
   if (error) redirect(`${url}?error=${encodeURIComponent(toMessage(error))}`);
   // 氏名の対応が決まったら、対応待ちで保留にしていた回答をそのまま処理に回す
   let held = 0;
-  if (Object.values(mapping).includes("full_name")) {
+  if (!hosted && Object.values(mapping).includes("full_name")) {
     const { data } = await supabase.rpc("reprocess_connection", { conn: connId });
     held = Number(data ?? 0);
   }
@@ -163,4 +172,28 @@ export async function reprocessConnection(fd: FormData) {
   const { data, error } = await supabase.rpc("reprocess_connection", { conn: connId });
   if (error) redirect(`${connUrl(orgId, connId)}?error=${encodeURIComponent(toMessage(error))}`);
   redirect(`${connUrl(orgId, connId)}?ok=${encodeURIComponent(`保留中の回答 ${data}件を処理に回しました。`)}`);
+}
+
+// ------------------------------------------------------------
+// 申し込みフォーム（このサービスの中で作って公開する）
+// ------------------------------------------------------------
+export type PublicFormDraft = {
+  title: string; description: string; questions: unknown[]; privacy_note: string; success_message: string;
+  closes_at: string | null; max_responses: number | null;
+};
+
+/** 作成画面から呼ぶ。publish が指定されていれば、保存に成功したあとで公開・停止も行う */
+export async function savePublicForm(orgId: string, connId: string, draft: PublicFormDraft, publish?: boolean) {
+  const supabase = await createClient();
+  const { error } = await supabase.rpc("save_public_form", {
+    conn: connId, p_title: draft.title, p_description: draft.description, p_questions: draft.questions,
+    p_privacy_note: draft.privacy_note, p_success_message: draft.success_message, p_closes_at: draft.closes_at, p_max_responses: draft.max_responses,
+  });
+  if (error) return { error: toMessage(error, "保存できませんでした（管理者のみ変更できます）。") };
+  if (publish !== undefined) {
+    const { error: e2 } = await supabase.rpc("set_public_form_published", { conn: connId, publish });
+    if (e2) return { error: toMessage(e2, "公開の状態を変更できませんでした。") };
+  }
+  revalidatePath(`/orgs/${orgId}/forms/${connId}`);
+  return { ok: true };
 }
