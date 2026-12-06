@@ -8,7 +8,20 @@ export type OrgBilling = {
   trial_ends_at: string;
   current_period_end: string | null;
   cancel_at_period_end: boolean;
+  suspended_at?: string | null;
 };
+
+const DAY = 86400e3;
+
+/** 契約切れで停止してから、データを削除するまでの日数（DB の org_deletion_due と同じ） */
+export const SUSPENDED_RETENTION_DAYS = 90;
+
+/** 契約切れで停止中の組織を削除する予定日。対象でなければ null */
+export function orgDeletionDue(b: OrgBilling): string | null {
+  if (b.status !== "suspended" || !b.billing_suspended || !b.suspended_at) return null;
+  return new Date(Date.parse(b.suspended_at) + SUSPENDED_RETENTION_DAYS * DAY).toISOString();
+}
+
 
 export const SUBSCRIPTION_LABEL: Record<string, string> = {
   trialing: "無料期間",
@@ -40,16 +53,17 @@ export const BILLING_EVENT_LABEL: Record<string, string> = {
   "invoice.payment_failed": "支払い失敗",
 };
 
-const DAY = 86400e3;
-
 /** 画面上部に出すお知らせ。出す必要がなければ null */
 export function billingNotice(b: OrgBilling, owner: boolean, now = nowMs()) {
   const link = owner;
   if (b.status === "suspended" && b.billing_suspended) {
     const why = b.subscription_status === "trialing" ? "無料期間が終了しました" : b.subscription_status === "canceled" ? "契約期間が終了しました" : "お支払いが確認できていません";
+    const due = orgDeletionDue(b);
+    const left = due ? Math.ceil((Date.parse(due) - now) / DAY) : null;
     return {
-      tone: "notice-warn", suspended: true, link,
-      text: `${why}。データの閲覧と出力のみ行えます。${owner ? "お申し込みいただくと、すぐに元どおり使えます。" : "組織のオーナーにお問い合わせください。"}`,
+      tone: left !== null && left <= 30 ? "notice-danger" : "notice-warn", suspended: true, link,
+      text: `${why}。データの閲覧と出力のみ行えます。${owner ? "お申し込みいただくと、すぐに元どおり使えます。" : "組織のオーナーにお問い合わせください。"}` +
+        (due ? (left! > 0 ? `このままの場合、${fmtDate(due)}に組織のデータをすべて削除します（あと${left}日）。` : "このままの場合、まもなく組織のデータをすべて削除します。") + "必要なデータは出力しておいてください。" : ""),
     };
   }
   if (b.subscription_status === "trialing") {

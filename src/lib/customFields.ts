@@ -2,7 +2,7 @@ export type FieldType = "text" | "long_text" | "number" | "date" | "select" | "m
 
 export type FieldDef = {
   id: string; entity: "person" | "company"; key: string; label: string; field_type: FieldType;
-  options: string[]; required: boolean; position: number; archived: boolean;
+  options: string[]; required: boolean; position: number; archived: boolean; sensitive?: boolean;
 };
 
 export const FIELD_TYPE_LABEL: Record<FieldType, string> = {

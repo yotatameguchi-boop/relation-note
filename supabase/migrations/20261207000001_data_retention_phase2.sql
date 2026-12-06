@@ -1,0 +1,540 @@
+-- データ管理の改善（第2弾・無料プランの範囲）
+--   1. 要配慮個人情報の項目：値を別の表に分け、権限「要配慮情報の閲覧」を持つ人だけが読み書きできる
+--   2. 本人1人分のデータの出力（開示請求への対応）
+--   3. 人物の保存期間：最後の接点から一定期間たった人物を自動で完全削除（組織が設定した場合だけ）
+--   4. 停止中の組織の自動削除：停止から90日。30日前・7日前に予告（画面とメール）してから削除する
+
+-- ------------------------------------------------------------
+-- 1. 要配慮個人情報の項目
+-- ------------------------------------------------------------
+alter table public.memberships drop constraint memberships_permissions_check;
+alter table public.memberships add constraint memberships_permissions_check check (
+  permissions <@ array['bulk_export', 'bulk_delete', 'merge_people', 'manage_permissions', 'manage_sharing', 'view_shared', 'bulk_email', 'view_sensitive']::text[]
+);
+create or replace function public.default_permissions(r public.org_role) returns text[]
+language sql immutable as $$
+  select case r
+    when 'owner' then array['bulk_export', 'bulk_delete', 'merge_people', 'manage_permissions', 'manage_sharing', 'view_shared', 'bulk_email', 'view_sensitive']
+    when 'admin' then array['bulk_export', 'merge_people']
+    else array[]::text[]
+  end
+$$;
+
+-- 要配慮の項目は人物のみ。作成時に要配慮にできる（値がまだないため）。あとからの切り替えは set_custom_field_sensitive で値ごと移す
+alter table public.custom_field_definitions add column sensitive boolean not null default false;
+alter table public.custom_field_definitions add constraint custom_field_definitions_sensitive_person check (not sensitive or entity = 'person');
+
+create table public.person_sensitive_fields (
+  organization_id uuid not null,
+  person_id uuid not null,
+  vals jsonb not null default '{}',
+  updated_at timestamptz not null default now(),
+  primary key (organization_id, person_id),
+  foreign key (organization_id, person_id) references public.people(organization_id, id) on delete cascade
+);
+alter table public.person_sensitive_fields enable row level security;
+create policy person_sensitive_read on public.person_sensitive_fields for select to authenticated
+  using (public.has_perm(organization_id, 'view_sensitive'));
+revoke all on public.person_sensitive_fields from public, anon, authenticated;
+grant select on public.person_sensitive_fields to authenticated;
+
+-- jsonb のうち、要配慮の項目だけを取り出す
+create or replace function public.sensitive_part(org uuid, vals jsonb) returns jsonb
+language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(jsonb_object_agg(e.key, e.value), '{}') from jsonb_each(coalesce(vals, '{}')) e
+  where exists (select 1 from public.custom_field_definitions d
+                where d.organization_id = org and d.entity = 'person' and d.key = e.key and d.sensitive)
+$$;
+revoke execute on function public.sensitive_part(uuid, jsonb) from public, anon, authenticated;
+
+create or replace function public.set_custom_fields(p_entity text, record_id uuid, vals jsonb) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  org uuid;
+  cur jsonb;
+  nxt jsonb;
+  sens jsonb;
+  scur jsonb;
+begin
+  if p_entity = 'person' then
+    select organization_id, custom_fields into org, cur from public.people where id = record_id;
+  elsif p_entity = 'company' then
+    select organization_id, custom_fields into org, cur from public.companies where id = record_id;
+  else
+    raise exception 'invalid_entity';
+  end if;
+  if org is null then raise exception 'not_found'; end if;
+  perform public.require_role(org, 'editor');
+  if p_entity = 'person' then
+    sens := public.sensitive_part(org, vals);
+    if sens <> '{}'::jsonb then
+      perform public.require_perm(org, 'view_sensitive');
+      select s.vals into scur from public.person_sensitive_fields s where s.organization_id = org and s.person_id = record_id;
+      insert into public.person_sensitive_fields (organization_id, person_id, vals, updated_at)
+        values (org, record_id, public.validate_custom_fields(org, 'person', sens, coalesce(scur, '{}')), now())
+        on conflict (organization_id, person_id) do update set vals = excluded.vals, updated_at = now();
+      vals := vals - array(select jsonb_object_keys(sens));
+    end if;
+  end if;
+  nxt := public.validate_custom_fields(org, p_entity, vals, cur);
+  if p_entity = 'person' then
+    update public.people set custom_fields = nxt where id = record_id;
+  else
+    update public.companies set custom_fields = nxt where id = record_id;
+  end if;
+  return nxt;
+end $$;
+
+-- フォームの回答から項目に入れるとき、要配慮の項目は別の表へ（既にある値は上書きしない）
+create or replace function public.trg_apply_custom_from_submission() returns trigger
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c public.form_connections;
+  m jsonb;
+  cur jsonb;
+  add jsonb := '{}';
+  sadd jsonb;
+  k text;
+begin
+  if new.person_id is null or new.status not in ('linked', 'created') or (old.person_id is not distinct from new.person_id and old.status = new.status) then
+    return null;
+  end if;
+  select * into c from public.form_connections where id = new.connection_id;
+  m := public.map_submission(new.raw, c.field_mapping) -> 'custom';
+  if m is null or m = '{}'::jsonb then return null; end if;
+  select custom_fields into cur from public.people where id = new.person_id;
+  for k in select jsonb_object_keys(m) loop
+    if not (cur ? k) then
+      begin
+        add := add || public.validate_custom_fields(new.organization_id, 'person', jsonb_build_object(k, m -> k), '{}');
+      exception when others then
+        null;
+      end;
+    end if;
+  end loop;
+  sadd := public.sensitive_part(new.organization_id, add);
+  if sadd <> '{}'::jsonb then
+    insert into public.person_sensitive_fields (organization_id, person_id, vals, updated_at)
+      values (new.organization_id, new.person_id, sadd, now())
+      on conflict (organization_id, person_id) do update set vals = excluded.vals || public.person_sensitive_fields.vals, updated_at = now();
+    add := add - array(select jsonb_object_keys(sadd));
+  end if;
+  if add <> '{}'::jsonb then
+    update public.people set custom_fields = add || custom_fields where id = new.person_id;
+  end if;
+  return null;
+end $$;
+
+-- 統合：統合で消える人物の要配慮の値を、残る人物へ（残る人物の値を優先）
+create or replace function public.trg_merge_sensitive() returns trigger
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  insert into public.person_sensitive_fields (organization_id, person_id, vals, updated_at)
+    select new.organization_id, new.kept_person_id, s.vals, now() from public.person_sensitive_fields s
+    where s.organization_id = new.organization_id and s.person_id = new.merged_person_id
+    on conflict (organization_id, person_id) do update set vals = excluded.vals || public.person_sensitive_fields.vals, updated_at = now();
+  return null;
+end $$;
+create trigger person_merge_history_sensitive after insert on public.person_merge_history
+  for each row execute function public.trg_merge_sensitive();
+
+-- 項目を要配慮にする／戻す。値をまとめて移す。どちらの向きも管理者かつ「要配慮情報の閲覧」の権限が必要
+create or replace function public.set_custom_field_sensitive(def uuid, on_off boolean) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  d public.custom_field_definitions;
+  n int;
+begin
+  select * into d from public.custom_field_definitions where id = def;
+  if d.id is null or d.entity <> 'person' then raise exception 'not_found' using errcode = 'P0002'; end if;
+  perform public.require_role(d.organization_id, 'admin');
+  perform public.require_perm(d.organization_id, 'view_sensitive');
+  if d.sensitive = on_off then return; end if;
+  if on_off then
+    insert into public.person_sensitive_fields (organization_id, person_id, vals, updated_at)
+      select p.organization_id, p.id, jsonb_build_object(d.key, p.custom_fields -> d.key), now()
+      from public.people p where p.organization_id = d.organization_id and p.custom_fields ? d.key
+      on conflict (organization_id, person_id) do update set vals = public.person_sensitive_fields.vals || excluded.vals, updated_at = now();
+    get diagnostics n = row_count;
+    update public.people set custom_fields = custom_fields - d.key where organization_id = d.organization_id and custom_fields ? d.key;
+    -- 統合前の記録の写し（組織の全員が読める）からも消す
+    update public.person_merge_history
+      set merged_snapshot = jsonb_set(merged_snapshot, '{person,custom_fields}', (merged_snapshot #> '{person,custom_fields}') - d.key)
+      where organization_id = d.organization_id and (merged_snapshot #> '{person,custom_fields}') ? d.key;
+  else
+    update public.people p set custom_fields = p.custom_fields || jsonb_build_object(d.key, s.vals -> d.key)
+      from public.person_sensitive_fields s
+      where s.organization_id = d.organization_id and s.person_id = p.id and p.organization_id = d.organization_id and s.vals ? d.key;
+    get diagnostics n = row_count;
+    update public.person_sensitive_fields set vals = vals - d.key, updated_at = now()
+      where organization_id = d.organization_id and vals ? d.key;
+  end if;
+  update public.custom_field_definitions set sensitive = on_off where id = def;
+  perform public.audit(d.organization_id, 'custom_field.sensitive', 'custom_field', def::text,
+    jsonb_build_object('label', d.label, 'sensitive', on_off, 'moved', n));
+end $$;
+revoke execute on function public.set_custom_field_sensitive(uuid, boolean) from public, anon;
+grant execute on function public.set_custom_field_sensitive(uuid, boolean) to authenticated;
+
+-- 一括出力：要配慮の列は、依頼した人に権限があるときだけ入れる（依頼の時点で判定してジョブに残す）
+create or replace function public.request_people_export(org uuid, filters jsonb default '{}') returns uuid
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  jid uuid;
+  sens boolean;
+begin
+  perform public.require_role(org, 'viewer');
+  perform public.require_perm(org, 'bulk_export');
+  sens := public.has_perm(org, 'view_sensitive');
+  jid := public.enqueue_job(org, 'export_people', null, jsonb_build_object('filters', coalesce(filters, '{}'), 'include_sensitive', sens));
+  insert into public.usage_records (organization_id, metric, period, quantity, status, idempotency_key, committed_at)
+    values (org, 'export', public.current_period(), 1, 'committed', 'export:' || jid, now());
+  perform public.audit(org, 'people.export', 'job', jid::text, jsonb_build_object('filters', filters, 'include_sensitive', sens));
+  return jid;
+end $$;
+
+-- ------------------------------------------------------------
+-- 完全な削除の中身を内部用に分ける（保存期間による自動削除と共用）
+-- ------------------------------------------------------------
+create or replace function public.purge_person_internal(org uuid, person uuid) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  merged uuid[];
+  ids text[];
+  emails text[];
+  n_sub int;
+  n_mail int;
+  n_audit int;
+begin
+  if not exists (select 1 from public.people where organization_id = org and id = person) then
+    raise exception 'not_found' using errcode = 'P0002';
+  end if;
+  select coalesce(array_agg(merged_person_id), '{}') into merged
+    from public.person_merge_history where organization_id = org and kept_person_id = person;
+  ids := array[person::text] || merged::text[];
+  select coalesce(array_agg(distinct e), '{}') into emails from (
+    select lower(btrim(value)) e from public.person_contacts
+      where organization_id = org and person_id = person and kind = 'email'
+    union
+    select lower(btrim(c->>'value')) from public.person_merge_history h,
+      jsonb_array_elements(coalesce(h.merged_snapshot->'contacts', '[]')) c
+      where h.organization_id = org and h.kept_person_id = person and c->>'kind' = 'email'
+  ) s where char_length(e) >= 5;
+
+  delete from public.form_submissions s
+    where s.organization_id = org
+      and (s.person_id = person or s.person_id = any(merged)
+           or (s.person_id is null and exists (select 1 from unnest(emails) em where strpos(lower(s.raw::text), em) > 0)));
+  get diagnostics n_sub = row_count;
+  update public.form_submissions set candidate_person_ids = array_remove(candidate_person_ids, person)
+    where organization_id = org and person = any(candidate_person_ids);
+  update public.email_recipients
+    set email = 'deleted-' || id::text || '@invalid.invalid', name = null
+    where organization_id = org and (person_id = person or lower(email) = any(emails));
+  get diagnostics n_mail = row_count;
+  delete from public.people where organization_id = org and id = person;
+  update public.audit_logs
+    set detail = detail - 'name' - 'merged_name'
+    where organization_id = org
+      and (target_id = any(ids) or detail->>'merged_person_id' = any(ids))
+      and (detail ? 'name' or detail ? 'merged_name');
+  get diagnostics n_audit = row_count;
+  return jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit);
+end $$;
+revoke execute on function public.purge_person_internal(uuid, uuid) from public, anon, authenticated;
+
+create or replace function public.purge_person(org uuid, person uuid) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare r jsonb;
+begin
+  perform public.require_role(org, 'admin');
+  r := public.purge_person_internal(org, person);
+  perform public.audit(org, 'person.purge', 'person', person::text, r);
+  return r;
+end $$;
+
+-- ------------------------------------------------------------
+-- 2. 本人1人分のデータの出力（開示請求）
+-- ------------------------------------------------------------
+-- 管理者のみ。要配慮の項目は「要配慮情報の閲覧」の権限があるときだけ含める。出力したことを操作履歴に残す（氏名は残さない）
+create or replace function public.export_person_data(org uuid, person uuid) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  p public.people;
+  sens boolean;
+  emails text[];
+  r jsonb;
+begin
+  perform public.require_role(org, 'admin');
+  select * into p from public.people where organization_id = org and id = person;
+  if p.id is null then raise exception 'not_found' using errcode = 'P0002'; end if;
+  sens := public.has_perm(org, 'view_sensitive');
+  select coalesce(array_agg(lower(btrim(value))), '{}') into emails from public.person_contacts
+    where organization_id = org and person_id = person and kind = 'email';
+
+  r := jsonb_build_object(
+    'exported_at', now(),
+    'organization', (select name from public.organizations where id = org),
+    'person', jsonb_build_object('氏名', p.full_name, 'ふりがな', p.full_name_kana, '地域', p.region,
+      '表示名', p.display_name, '関心', p.interests, 'スキル', p.skills, 'その他の回答項目', p.attributes,
+      '参加回数', p.attendance_count, '最終参加日', p.last_attended_at, '初回登録', p.first_seen_at, '更新', p.updated_at),
+    'contacts', (select coalesce(jsonb_agg(jsonb_build_object('種類', kind, '値', value, 'ラベル', label, '登録', created_at) order by created_at), '[]')
+                 from public.person_contacts where organization_id = org and person_id = person),
+    'tags', (select coalesce(jsonb_agg(t.name order by t.name), '[]') from public.person_tags pt
+             join public.tags t on t.organization_id = org and t.id = pt.tag_id
+             where pt.organization_id = org and pt.person_id = person),
+    'custom_fields', (select coalesce(jsonb_object_agg(d.label, p.custom_fields -> d.key), '{}') from public.custom_field_definitions d
+                      where d.organization_id = org and d.entity = 'person' and p.custom_fields ? d.key),
+    'sensitive_fields', case when sens then
+        (select coalesce(jsonb_object_agg(d.label, s.vals -> d.key), '{}') from public.custom_field_definitions d
+         join public.person_sensitive_fields s on s.organization_id = org and s.person_id = person
+         where d.organization_id = org and d.entity = 'person' and s.vals ? d.key)
+      else to_jsonb('（要配慮情報の閲覧の権限がないため含めていません）'::text) end,
+    'notes', (select coalesce(jsonb_agg(jsonb_build_object('内容', body, '日時', created_at) order by created_at), '[]')
+              from public.person_notes where organization_id = org and person_id = person),
+    'participations', (select coalesce(jsonb_agg(jsonb_build_object('イベント', e.title, '開始', e.starts_at, '状態', ep.status, 'メモ', ep.note) order by e.starts_at), '[]')
+                       from public.event_participations ep join public.events e on e.organization_id = org and e.id = ep.event_id
+                       where ep.organization_id = org and ep.person_id = person),
+    'interactions', (select coalesce(jsonb_agg(jsonb_build_object('種類', kind, '方向', direction, '日時', occurred_at, '件名', subject, '内容', body) order by occurred_at), '[]')
+                     from public.interactions where organization_id = org and person_id = person),
+    'tasks', (select coalesce(jsonb_agg(jsonb_build_object('件名', title, '内容', description, '期限', due_date, '状態', status) order by created_at), '[]')
+              from public.tasks where organization_id = org and person_id = person),
+    'companies', (select coalesce(jsonb_agg(jsonb_build_object('企業', c.name, '役職', l.title, '部署', l.department)), '[]')
+                  from public.person_company_links l join public.companies c on c.organization_id = org and c.id = l.company_id
+                  where l.organization_id = org and l.person_id = person),
+    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', s.raw) order by s.received_at), '[]')
+                         from public.form_submissions s join public.form_connections fc on fc.organization_id = org and fc.id = s.connection_id
+                         where s.organization_id = org and s.person_id = person),
+    'emails', (select coalesce(jsonb_agg(jsonb_build_object('配信', ec.name, '件名', ec.subject, '宛先', r2.email, '状態', r2.status, '送信', r2.sent_at, '開封', r2.opened_at) order by r2.sent_at), '[]')
+               from public.email_recipients r2 join public.email_campaigns ec on ec.organization_id = org and ec.id = r2.campaign_id
+               where r2.organization_id = org and r2.person_id = person),
+    'email_optout', exists (select 1 from public.email_optouts o where o.organization_id = org and o.email = any(emails)),
+    'sharing', (select coalesce(jsonb_agg(jsonb_build_object('共有先', o2.name, '目的', a.purpose, '項目', a.allowed_fields, '状態', a.status, '確認日', a.confirmed_at, '期限', a.valid_until)), '[]')
+                from public.sharing_authorizations a join public.organizations o2 on o2.id = a.target_organization_id
+                where a.organization_id = org and a.person_id = person),
+    'merged_records', (select coalesce(jsonb_agg(jsonb_build_object('統合日', h.created_at, '氏名', h.merged_snapshot #>> '{person,full_name}',
+                         '連絡先', (select coalesce(jsonb_agg(c->>'value'), '[]') from jsonb_array_elements(coalesce(h.merged_snapshot->'contacts', '[]')) c)) order by h.created_at), '[]')
+                       from public.person_merge_history h where h.organization_id = org and h.kept_person_id = person)
+  );
+  perform public.audit(org, 'person.export_one', 'person', person::text, jsonb_build_object('include_sensitive', sens));
+  return r;
+end $$;
+revoke execute on function public.export_person_data(uuid, uuid) from public, anon;
+grant execute on function public.export_person_data(uuid, uuid) to authenticated;
+
+-- ------------------------------------------------------------
+-- 3. 人物の保存期間（最後の接点から N 日。組織が設定したときだけ）
+-- ------------------------------------------------------------
+alter table public.organizations add column people_retention_days integer
+  check (people_retention_days is null or people_retention_days between 365 and 3650);
+
+-- 保存期間の変更はオーナーだけ。変更は操作履歴に残す
+create or replace function public.set_people_retention(org uuid, days int) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  prev int;
+begin
+  perform public.require_role(org, 'owner');
+  if days is not null and days not between 365 and 3650 then raise exception 'invalid_retention_days' using errcode = '22023'; end if;
+  select people_retention_days into prev from public.organizations where id = org;
+  if prev is not distinct from days then return; end if;
+  update public.organizations set people_retention_days = days where id = org;
+  perform public.audit(org, 'org.people_retention', 'organization', org::text, jsonb_build_object('from', prev, 'to', days));
+end $$;
+revoke execute on function public.set_people_retention(uuid, int) from public, anon;
+grant execute on function public.set_people_retention(uuid, int) to authenticated;
+
+-- 最後の接点：登録・更新・参加・やりとり・フォームの回答のうち最も新しい日時（メールを送っただけでは接点にしない）
+create or replace function public.inactive_people(org uuid, days int, max_rows int default 500) returns setof uuid
+language sql stable security definer set search_path = public, extensions as $$
+  select p.id from public.people p
+  where p.organization_id = org
+    and greatest(p.created_at, p.updated_at, coalesce(p.last_attended_at, '-infinity'),
+          coalesce((select max(i.occurred_at) from public.interactions i where i.organization_id = org and i.person_id = p.id), '-infinity'),
+          coalesce((select max(s.received_at) from public.form_submissions s where s.organization_id = org and s.person_id = p.id), '-infinity'))
+        < now() - make_interval(days => days)
+  order by p.id
+  limit greatest(1, least(max_rows, 100000))
+$$;
+revoke execute on function public.inactive_people(uuid, int, int) from public, anon, authenticated;
+
+-- 設定画面の確認用：その日数にしたら何人が対象になるか（オーナー・管理者）
+create or replace function public.people_retention_preview(org uuid, days int) returns int
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  perform public.require_role(org, 'admin');
+  if days is null or days not between 365 and 3650 then return 0; end if;
+  return (select count(*) from public.inactive_people(org, days, 100000));
+end $$;
+revoke execute on function public.people_retention_preview(uuid, int) from public, anon;
+grant execute on function public.people_retention_preview(uuid, int) to authenticated;
+
+create or replace function public.purge_inactive_people(per_org int default 500) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  o record;
+  pid uuid;
+  n int;
+  total int := 0;
+begin
+  for o in select id, people_retention_days from public.organizations where people_retention_days is not null and status <> 'cancelled' loop
+    n := 0;
+    for pid in select * from public.inactive_people(o.id, o.people_retention_days, per_org) loop
+      perform public.purge_person_internal(o.id, pid);
+      n := n + 1;
+    end loop;
+    if n > 0 then
+      perform public.audit(o.id, 'person.retention_purge', 'person', null, jsonb_build_object('count', n, 'days', o.people_retention_days));
+      total := total + n;
+    end if;
+  end loop;
+  return jsonb_build_object('purged', total);
+end $$;
+revoke execute on function public.purge_inactive_people(int) from public, anon, authenticated;
+
+-- ------------------------------------------------------------
+-- 4. 停止中の組織の自動削除（規約 第8条：停止後90日）
+-- ------------------------------------------------------------
+alter table public.organizations add column suspended_at timestamptz;
+-- 既に停止中の組織は、この変更の反映日から数える（さかのぼって消さない）
+update public.organizations set suspended_at = now() where status = 'suspended';
+
+create table public.org_retention_notices (
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  stage text not null check (stage in ('30d', '7d')),
+  due_at timestamptz not null,
+  notified_at timestamptz not null default now(),
+  primary key (organization_id, stage)
+);
+alter table public.org_retention_notices enable row level security;
+create policy org_retention_notices_read on public.org_retention_notices for select to authenticated
+  using (public.is_member(organization_id));
+revoke all on public.org_retention_notices from public, anon, authenticated;
+grant select on public.org_retention_notices to authenticated;
+
+-- 削除した組織の記録（組織と一緒に消えないよう外部キーなし。運営者だけが見る。個人情報は含めない）
+create table public.org_deletion_log (
+  id bigint generated always as identity primary key,
+  organization_id uuid not null,
+  reason text not null,
+  suspended_at timestamptz,
+  files integer not null default 0,
+  deleted_at timestamptz not null default now()
+);
+alter table public.org_deletion_log enable row level security;
+revoke all on public.org_deletion_log from public, anon, authenticated;
+
+create or replace function public.trg_org_suspended_at() returns trigger
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if new.status = 'suspended' and old.status is distinct from 'suspended' then
+    new.suspended_at := now();
+  elsif new.status <> 'suspended' then
+    new.suspended_at := null;
+    delete from public.org_retention_notices where organization_id = new.id;
+  end if;
+  return new;
+end $$;
+create trigger organizations_suspended_at before update of status on public.organizations
+  for each row execute function public.trg_org_suspended_at();
+
+alter table public.jobs drop constraint jobs_kind_check;
+alter table public.jobs add constraint jobs_kind_check
+  check (kind in ('process_submissions', 'photo_analysis', 'export_people', 'send_campaign', 'send_test_email', 'task_digest',
+                  'sync_connector', 'retention_notice', 'org_purge'));
+
+-- 自動削除の対象：契約・無料期間の終了で停止中になった組織だけ（運営者が手で止めた組織は対象外）
+create or replace function public.org_deletion_due(org uuid) returns timestamptz
+language sql stable security definer set search_path = public, extensions as $$
+  select suspended_at + interval '90 days' from public.organizations
+  where id = org and status = 'suspended' and billing_suspended and suspended_at is not null
+$$;
+revoke execute on function public.org_deletion_due(uuid) from public, anon, authenticated;   -- 画面は organizations.suspended_at から計算する
+
+-- 毎日：予告の登録（30日前・7日前）と、削除ジョブの登録
+-- 削除するのは、期限を過ぎ、2回の予告が済み、7日前の予告から7日以上たったものだけ
+create or replace function public.process_suspended_orgs() returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  o record;
+  due timestamptz;
+  n_notice int := 0;
+  n_purge int := 0;
+  st text;
+begin
+  for o in select id, suspended_at from public.organizations
+           where status = 'suspended' and billing_suspended and suspended_at is not null loop
+    due := o.suspended_at + interval '90 days';
+    foreach st in array array['30d', '7d'] loop
+      if due - now() <= (case st when '30d' then interval '30 days' else interval '7 days' end)
+         and not exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = st) then
+        -- 予告に書く日付：本来の期限。予告が遅れた（期限間近・期限切れで始まった）ときは、予告から7日後
+        insert into public.org_retention_notices (organization_id, stage, due_at) values (o.id, st, greatest(due, now() + interval '7 days'));
+        perform public.enqueue_job(o.id, 'retention_notice', null, jsonb_build_object('stage', st, 'due_at', greatest(due, now() + interval '7 days')));
+        n_notice := n_notice + 1;
+      end if;
+    end loop;
+    if now() >= due
+       and exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = '30d')
+       and exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = '7d' and notified_at <= now() - interval '7 days')
+       and not exists (select 1 from public.jobs where organization_id = o.id and kind = 'org_purge' and status in ('queued', 'running')) then
+      perform public.enqueue_job(o.id, 'org_purge', null, jsonb_build_object('due_at', due));
+      n_purge := n_purge + 1;
+    end if;
+  end loop;
+  return jsonb_build_object('notices', n_notice, 'purges', n_purge);
+end $$;
+revoke execute on function public.process_suspended_orgs() from public, anon, authenticated;
+
+-- 予告メールの宛先（オーナーと管理者）
+create or replace function public.worker_retention_notice(job uuid) returns jsonb
+language sql stable security definer set search_path = public, extensions as $$
+  select jsonb_build_object(
+    'org_id', o.id, 'org_name', o.name, 'stage', j.payload->>'stage', 'due_at', j.payload->>'due_at',
+    'still_due', public.org_deletion_due(o.id) is not null,
+    'recipients', coalesce((select jsonb_agg(jsonb_build_object('email', u.email, 'name', u.display_name))
+                            from public.memberships m join public.users u on u.id = m.user_id
+                            where m.organization_id = o.id and m.role in ('owner', 'admin')), '[]'))
+  from public.jobs j join public.organizations o on o.id = j.organization_id
+  where j.id = job and j.kind = 'retention_notice'
+$$;
+
+-- 削除の直前確認（ファイルを消す前に呼ぶ）。再開した組織などは消さない
+create or replace function public.worker_org_purge_check(job uuid) returns boolean
+language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(public.org_deletion_due(j.organization_id) <= now(), false)
+  from public.jobs j where j.id = job and j.kind = 'org_purge'
+$$;
+
+-- 組織を削除する。ジョブの行も組織と一緒に消えるので、キューのメッセージを先に片付ける
+create or replace function public.worker_purge_org(job uuid, msg bigint, p_files int) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  org uuid;
+  sus timestamptz;
+begin
+  select j.organization_id into org from public.jobs j where j.id = job and j.kind = 'org_purge';
+  if org is null then return 'missing'; end if;
+  if not coalesce(public.org_deletion_due(org) <= now(), false) then
+    perform public.worker_complete(job, msg, jsonb_build_object('skipped', 'no_longer_due'));
+    return 'skipped';
+  end if;
+  select suspended_at into sus from public.organizations where id = org;
+  insert into public.org_deletion_log (organization_id, reason, suspended_at, files) values (org, 'suspended_90_days', sus, coalesce(p_files, 0));
+  perform pgmq.archive('jobs', msg);
+  delete from public.organizations where id = org;
+  return 'deleted';
+end $$;
+
+do $$
+declare f text;
+begin
+  foreach f in array array['worker_retention_notice(uuid)', 'worker_org_purge_check(uuid)', 'worker_purge_org(uuid, bigint, int)'] loop
+    execute format('revoke execute on function public.%s from public, anon, authenticated', f);
+    execute format('grant execute on function public.%s to service_role', f);
+  end loop;
+end $$;
+
+-- 毎日 3:10（日本時間）に停止中の組織を、3:40 に保存期間を過ぎた人物を処理する
+select cron.schedule('npo-crm-suspended-orgs', '10 18 * * *', 'select public.process_suspended_orgs()');
+select cron.schedule('npo-crm-people-retention', '40 18 * * *', 'select public.purge_inactive_people()');

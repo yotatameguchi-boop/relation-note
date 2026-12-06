@@ -37,6 +37,25 @@ async function setRequireMfa(fd: FormData) {
   redirect(`/orgs/${orgId}/settings?ok=${encodeURIComponent(on ? "二段階認証を必須にしました。未設定のスタッフは、次に画面を開いたときに設定を求められます。" : "二段階認証の必須を解除しました。")}#security`);
 }
 
+async function setRetention(fd: FormData) {
+  "use server";
+  const orgId = String(fd.get("orgId"));
+  const raw = String(fd.get("years") ?? "");
+  const days = raw === "" ? null : Math.round(Number(raw) * 365);
+  const back = (q: string) => redirect(`/orgs/${orgId}/settings?${q}#retention`);
+  const supabase = await createClient();
+  if (days !== null) {
+    const { data: n, error } = await supabase.rpc("people_retention_preview", { org: orgId, days });
+    if (error) back(`error=${encodeURIComponent(toMessage(error))}`);
+    // 今すぐ削除の対象になる人がいるときは、人数を見てから確認してもらう
+    if ((n ?? 0) > 0 && fd.get("confirm") !== String(days)) back(`retention_days=${days}&retention_count=${n}`);
+  }
+  const { error } = await supabase.rpc("set_people_retention", { org: orgId, days });
+  if (error) back(`error=${encodeURIComponent(toMessage(error, "保存できませんでした（オーナーのみ変更できます）。"))}`);
+  revalidatePath(`/orgs/${orgId}/settings`);
+  back(`ok=${encodeURIComponent(days === null ? "人物の保存期間を「設定しない」にしました。自動では削除しません。" : `人物の保存期間を${days / 365}年にしました。毎日、最後の接点からこの期間を過ぎた人物を削除します。`)}`);
+}
+
 async function destroy(fd: FormData) {
   "use server";
   const orgId = String(fd.get("orgId"));
@@ -60,7 +79,7 @@ async function destroy(fd: FormData) {
   redirect(`/orgs?ok=deleted`);
 }
 
-export default async function Settings({ params, searchParams }: { params: Promise<{ orgId: string }>; searchParams: Promise<{ error?: string; ok?: string }> }) {
+export default async function Settings({ params, searchParams }: { params: Promise<{ orgId: string }>; searchParams: Promise<{ error?: string; ok?: string; retention_days?: string; retention_count?: string }> }) {
   const { orgId } = await params;
   const sp = await searchParams;
   const m = await requireMembership(orgId);
@@ -108,6 +127,36 @@ export default async function Settings({ params, searchParams }: { params: Promi
       {m.role !== "viewer" && (m.role === "owner" || m.role === "admin") && (
         <p><a className="btn btn-secondary" href={`/orgs/${orgId}/settings/fields`}>人物・企業の項目を設定する</a></p>
       )}
+      <form action={setRetention} className="card" id="retention">
+        <input type="hidden" name="orgId" value={orgId} />
+        <h2 style={{ marginTop: 0 }}>人物の保存期間</h2>
+        <p className="small muted">
+          最後の接点（登録・更新・イベント参加・やりとりの記録・フォームの回答のうち最も新しいもの）から、設定した年数を過ぎた人物を毎日自動で完全に削除します。
+          メールを送っただけでは接点に含めません。初期値は「設定しない」（自動では削除しない）です。個人情報を必要な期間だけ持つための設定で、規約・個人情報の取扱いで保存期間を定めている組織向けです。
+        </p>
+        {!owner && <p className="notice notice-info small">変更はオーナーのみ行えます。</p>}
+        {owner && sp.retention_days && sp.retention_count && (
+          <div className="notice notice-danger small">
+            {Number(sp.retention_days) / 365}年にすると、今の時点で<strong>{Number(sp.retention_count).toLocaleString()}人</strong>が削除の対象になり、今夜（3時40分ごろ）から削除が始まります。削除した人物は元に戻せません。
+            必要なら先に一括出力してください。よければ下の確認にチェックして、もう一度保存してください。
+            <label className="row" style={{ marginTop: 6, color: "var(--text)" }}>
+              <input type="checkbox" name="confirm" value={sp.retention_days} required />{Number(sp.retention_count).toLocaleString()}人が削除されることを確認しました
+            </label>
+          </div>
+        )}
+        <fieldset disabled={!owner} style={{ border: 0, padding: 0, margin: 0 }}>
+          <div className="row" style={{ alignItems: "flex-end" }}>
+            <label className="inline-field">保存期間
+              <select name="years" defaultValue={sp.retention_days ? String(Number(sp.retention_days) / 365) : org.people_retention_days ? String(org.people_retention_days / 365) : ""}>
+                <option value="">設定しない（自動で削除しない）</option>
+                {[1, 2, 3, 5, 7, 10].map((y) => <option key={y} value={y}>最後の接点から{y}年</option>)}
+              </select>
+            </label>
+            <button className="btn-secondary">保存</button>
+          </div>
+        </fieldset>
+      </form>
+
       <div className="card">
         <h2 style={{ marginTop: 0 }}>機能の有効化状況</h2>
         <table className="small"><tbody>

@@ -6,7 +6,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { env } from "@/lib/env";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 import { PRICING, withTax, yen } from "@/lib/legal";
-import { BILLING_EVENT_LABEL, STRIPE_STATUS_LABEL, SUBSCRIPTION_LABEL } from "@/lib/billing";
+import { BILLING_EVENT_LABEL, orgDeletionDue, STRIPE_STATUS_LABEL, SUBSCRIPTION_LABEL, SUSPENDED_RETENTION_DAYS, type OrgBilling } from "@/lib/billing";
 import { billingConfigured, createCheckoutSession, createCustomer, createPortalSession, isTestMode } from "@/lib/stripe";
 import { Flash } from "@/components/ui";
 
@@ -70,7 +70,7 @@ export default async function Billing({ params, searchParams }: { params: Promis
   await requireMembership(orgId, "owner");
   const supabase = await createClient();
   const [{ data: org }, { data: events }] = await Promise.all([
-    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, billing_cycle, stripe_customer_id, plans(name)").eq("id", orgId).single(),
+    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, suspended_at, billing_cycle, stripe_customer_id, plans(name)").eq("id", orgId).single(),
     supabase.from("billing_events").select("id, type, detail, received_at").eq("organization_id", orgId).order("received_at", { ascending: false }).limit(10),
   ]);
   if (!org) return null;
@@ -97,6 +97,12 @@ export default async function Billing({ params, searchParams }: { params: Promis
             {SUBSCRIPTION_LABEL[org.subscription_status] ?? org.subscription_status}{org.status === "suspended" ? "（停止中：閲覧・出力のみ）" : ""}
           </span>
         </div>
+        {orgDeletionDue(org as unknown as OrgBilling) && (
+          <p className="small" style={{ marginTop: 8 }}>
+            契約切れで停止してから{SUSPENDED_RETENTION_DAYS}日たつと、組織のデータ（人物・イベント・写真・履歴など）をすべて削除します。
+            削除予定日：<strong>{fmtDate(orgDeletionDue(org as unknown as OrgBilling)!)}</strong>（30日前と7日前にも画面とメールでお知らせします）
+          </p>
+        )}
         <table className="small" style={{ marginTop: 12 }}><tbody>
           <tr><th>プラン</th><td>{(org.plans as unknown as { name: string } | null)?.name ?? "—"}</td></tr>
           {org.subscription_status === "trialing" && <tr><th>無料期間</th><td>{fmtDateTime(org.trial_ends_at)} まで</td></tr>}
