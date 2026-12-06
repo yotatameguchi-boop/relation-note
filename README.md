@@ -197,16 +197,41 @@ Vercel の環境変数 `MAIL_SENDING_CONFIGURED=1` を入れると画面の送�
 
 - `/api/health`：状態（ok／degraded／down）。`Authorization: Bearer <HEALTH_TOKEN>` 付きで指標と問題の一覧
 - GitHub Actions `monitor`：30分ごとに確認し、異常なら Issue（ラベル `monitor`）を作成して GitHub からメールで知らせる。回復したら自動で閉じる。通知の経路は手動実行の `simulate_failure` で試せる
+- バックアップ・出力ファイル：`backup_stale`（48時間以上バックアップがない → `~/Library/Logs/relationnote-backup.log`）、`backup_not_encrypted`、`exports_not_removed`（24時間を過ぎた出力ファイルが残っている → ワーカーのログ）
 - 異常のときに見るもの：`worker_stale`（ワーカーが10分以上動いていない → Supabase の Edge Function のログと pg_cron の実行履歴）、`queue_backlog`（ジョブの滞留）、`dead_jobs_24h`（失敗の多発 → 「処理状況」画面）、`db_size`（容量。無料枠の上限は500MB）
 - `HEALTH_TOKEN` は Vercel（本番・プレビュー）と GitHub の secrets に同じ値。手元の `.env.local` の `REMOTE_HEALTH_TOKEN`
 
 ## バックアップと復元
 
-- 取得：`scripts/backup.sh`（保存先 `~/Claude/npo-crm-backups/日時/`。個人情報を含むのでリポジトリの外。30日より古いものは削除）
-- 試験：`scripts/restore-test.sh <バックアップのフォルダ>`（本番と同じ版で空の Supabase を手元に立てて復元し、件数・RLS・ファイルのハッシュ・ログインを確認）
-- **無料枠には自動バックアップがない**。有料化までは毎日 `scripts/backup.sh` を実行する
+- 取得：`scripts/backup.sh`（保存先 `~/Claude/npo-crm-backups/日時.tar.gz.enc`。個人情報を含むのでリポジトリの外。30日より古いものは削除）
+  - **暗号化して保存する**（AES-256、鍵は合言葉から PBKDF2 で作る。改ざん・破損は `.hmac` で検出）。暗号化前のフォルダは、読み戻せることを確かめてから消す
+  - 合言葉は macOS のキーチェーン（`relationnote-backup`）。**パスワード管理ツールにも保存しておく**（失うと戻せない）
+  - `BACKUP_COPY_DIR=<フォルダ>` で別の場所（iCloud Drive・Google ドライブの同期フォルダ、外付けディスク）にも複製する
+  - 成功すると本番DBに実行記録（時刻・大きさ・ハッシュだけ）を書き、監視が鮮度を見る
+- **毎日の自動化（無料）**：`scripts/setup-backup.sh --copy-dir <複製先>`。合言葉を作り、launchd に毎日 3:30 の実行を登録する（スリープ中なら起きたときに動く。Docker Desktop の起動が必要）。止めるときは `--uninstall`
+- 監視：最後のバックアップから48時間を過ぎると `/api/health` が `backup_stale` を返し、`monitor` が Issue を立てる（一度も記録がないうちは知らせない）
+- 試験：`scripts/restore-test.sh <バックアップ（.tar.gz.enc）>`（照合・復号してから、本番と同じ版で空の Supabase を手元に立てて復元し、件数・RLS・ファイルのハッシュ・ログインを確認）
+- 無料枠には Supabase 側の自動バックアップがない。有料プラン（Pro）にすれば毎日の自動バックアップが加わる（手元の暗号化バックアップは続ける）
 - 本番の障害で新しいプロジェクトへ戻す場合：新しいプロジェクトに `roles.sql` → `schema.sql` → `select pgmq.create('jobs')` → `set session_replication_role = replica` で `data.sql`（`restore-test.sh` と同じ順）。続けて `storage-sync.mjs upload`、マイグレーション履歴の `supabase migration repair`、pg_cron の予定と Vault の秘密の再設定、外部連携の再連携、Vercel の接続先の切り替え
 - 結果：`eval/reports/operations-readiness.md`
+
+## 削除とデータの保存期間
+
+- 人物の削除：人物の画面の「人物の削除」。通常は回答原文とメール送信記録を残し、紐づけだけ外す
+  - **完全に削除**（本人から削除を求められたとき）：チェックを入れて削除すると、回答原文（紐づけ前・確認待ちのものも、本人のメールアドレスを含むものは対象）を削除し、メール送信記録の宛先と名前を匿名化し、操作履歴に残る氏名も消す（`purge_person`、管理者のみ）。配信停止リストのアドレスは、再登録時に誤送信しないために残す
+- 一括出力のCSV：作成から24時間でワーカーが自動削除する。消えたものは「処理状況」に「期限切れ」と出る
+- 組織の削除：写真・解析用画像・出力ファイルをサブフォルダごと消してから、組織を削除する。ファイルを消せなければ組織も消さない
+  - 以前の削除で残ったファイルの確認と片付け：`ENV_FILE=.env.remote node scripts/cleanup-orphan-storage.mjs`（調べるだけ）→ `--delete --reason "…"`
+- 停止中の組織の自動削除（規約 第8条の90日）は未実装。通知のメール送信（SMTP）を設定してから入れる
+
+## 運営者のデータ閲覧
+
+運営者（当社）が組織のデータに触れたときは、組織の「操作履歴 › 運営者によるアクセス」に記録が残る（`operator_access_logs`、追記のみ・保存期間3年。運営者もアプリの鍵では書き換え・削除できない）。
+
+- 運営者用スクリプト（`reset-mfa.mjs`、本番での `set-feature.mjs`、`cleanup-orphan-storage.mjs --delete`）は `--reason "…"`（5文字以上）が必須で、作業の前に記録を書く。記録できなければ作業しない
+- **Supabase の管理画面で組織のデータを見る・直す前に**：`ENV_FILE=.env.remote node scripts/ops-access.mjs --org <組織ID> --action view --reason "…" [--ticket "…"]`
+- 担当者名は `OPERATOR_NAME`（未設定なら git の user.name）
+- 限界：管理画面（SQL Editor など）での閲覧そのものは自動では記録されない。上の手順を守ることが前提。DB のオーナー権限では記録の表も変更できる
 
 ## 負荷試験
 

@@ -9,7 +9,10 @@ export async function GET(_req: Request, { params }: { params: Promise<{ orgId: 
   const { data: allowed } = await supabase.rpc("has_perm", { org: orgId, perm: "bulk_export" });
   if (!allowed) return NextResponse.json({ error: "forbidden" }, { status: 403 });
   const { data: job } = await supabase.from("jobs").select("id, kind, status, result").eq("organization_id", orgId).eq("id", jobId).maybeSingle();
-  const path = (job?.result as { path?: string } | null)?.path;
+  const result = job?.result as { path?: string; removed_at?: string } | null;
+  // 出力ファイルは24時間で自動削除する（410：期限切れ）
+  if (job?.kind === "export_people" && result?.removed_at) return NextResponse.json({ error: "expired" }, { status: 410 });
+  const path = result?.path;
   if (!job || job.kind !== "export_people" || job.status !== "succeeded" || !path?.startsWith(`${orgId}/`)) {
     return NextResponse.json({ error: "not_ready" }, { status: 404 });
   }

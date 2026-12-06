@@ -328,7 +328,11 @@ export default async function PersonPage({ params, searchParams }: {
         <form action={deletePerson} className="card">
           {hidden}
           <h2 style={{ marginTop: 0 }}>人物の削除</h2>
-          <p className="small muted">連絡先・メモ・参加履歴も削除されます。応募回答の原文は残り、人物との紐づけだけが外れます。</p>
+          <p className="small muted">連絡先・メモ・参加履歴・統合前の記録も削除されます。通常の削除では、応募回答の原文とメール送信記録は残り、人物との紐づけだけが外れます。</p>
+          <label className="row small" style={{ alignItems: "flex-start", flexWrap: "nowrap", margin: "8px 0 12px", color: "var(--text)" }}>
+            <input type="checkbox" name="purge" value="1" style={{ marginTop: 3 }} />
+            <span>完全に削除する（本人から削除を求められたとき）：応募回答の原文も削除し、メール送信記録の宛先と、操作履歴に残る氏名も消します。元に戻せません。</span>
+          </label>
           <button className="btn-danger">この人物を削除</button>
         </form>
       )}
