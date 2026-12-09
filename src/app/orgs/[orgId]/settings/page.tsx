@@ -5,6 +5,7 @@ import { getFeatures, requireMembership } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { toMessage } from "@/lib/errors";
+import { removeFolderDeep } from "@/lib/storage-cleanup";
 import { fmtBytes, nowMs } from "@/lib/format";
 import { USAGE_LABEL, type Usage } from "@/lib/usage";
 import { Flash, Meter } from "@/components/ui";
@@ -45,15 +46,14 @@ async function destroy(fd: FormData) {
   const { data: isOwner } = await supabase.rpc("has_role", { org: orgId, min_role: "owner" });
   const { data: org } = await supabase.from("organizations").select("name").eq("id", orgId).maybeSingle();
   if (!isOwner || org?.name !== confirm) redirect(`/orgs/${orgId}/settings?error=${encodeURIComponent(isOwner ? "確認用の組織名が一致しません。" : "この操作を行う権限がありません。")}`);
-  // 写真・出力ファイル（組織IDフォルダ配下）を削除してから組織を削除
+  // 写真・解析用画像・出力ファイル（組織IDフォルダ配下をサブフォルダごと）を削除してから組織を削除。
+  // ファイルを消せなかったときは組織も消さない（規約の「直ちに削除」を守るため、やり直せる状態で止める）
   const admin = createAdminClient();
-  for (const bucket of ["photos", "exports"]) {
-    for (;;) {
-      const { data: files } = await admin.storage.from(bucket).list(orgId, { limit: 1000 });
-      if (!files?.length) break;
-      await admin.storage.from(bucket).remove(files.map((f) => `${orgId}/${f.name}`));
-      if (files.length < 1000) break;
-    }
+  try {
+    for (const bucket of ["photos", "exports"]) await removeFolderDeep(admin.storage.from(bucket), orgId);
+  } catch (e) {
+    console.error("delete organization: storage cleanup failed", (e as Error).message);
+    redirect(`/orgs/${orgId}/settings?error=${encodeURIComponent("写真・出力ファイルの削除に失敗したため、組織は削除していません。時間をおいてもう一度お試しください。")}`);
   }
   const { error } = await supabase.rpc("delete_organization", { org: orgId, confirm_name: confirm });
   if (error) redirect(`/orgs/${orgId}/settings?error=${encodeURIComponent(toMessage(error))}`);

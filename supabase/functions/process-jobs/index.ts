@@ -375,10 +375,20 @@ async function maintenance(db: SupabaseClient) {
   return expired.length;
 }
 
+// CSV出力ファイルは作成から24時間で消す（個人情報のコピーを溜めない）。消せたものだけ「削除済み」にする
+export async function removeExpiredExports(db: SupabaseClient) {
+  const expired = await rpc<{ job_id: string; path: string }[]>(db, "worker_expired_exports", { max_rows: 100 });
+  if (!expired.length) return 0;
+  const { error } = await db.storage.from("exports").remove(expired.map((e) => e.path));
+  if (error) throw error;
+  for (const e of expired) await rpc(db, "worker_mark_export_removed", { job: e.job_id });
+  return expired.length;
+}
+
 export async function runWorker(db: SupabaseClient) {
   const started = Date.now();
   const deadline = started + TIME_BUDGET_MS;
-  const summary = { processed: 0, failed: 0, removed_photos: 0 };
+  const summary = { processed: 0, failed: 0, removed_photos: 0, removed_exports: 0 };
   while (Date.now() < deadline - 5000) {
     const jobs = await rpc<Claimed[]>(db, "worker_claim", { batch_size: 5, visibility_seconds: VISIBILITY_SECONDS });
     if (!jobs.length) break;
@@ -402,6 +412,7 @@ export async function runWorker(db: SupabaseClient) {
     }));
   }
   summary.removed_photos = await maintenance(db).catch((e) => (console.error("maintenance", e), 0));
+  summary.removed_exports = await removeExpiredExports(db).catch((e) => (console.error("export cleanup", e), 0));
   return { ...summary, ms: Date.now() - started };
 }
 

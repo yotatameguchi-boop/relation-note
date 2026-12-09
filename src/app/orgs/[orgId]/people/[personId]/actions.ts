@@ -85,6 +85,13 @@ export async function deleteNote(fd: FormData) {
 export async function deletePerson(fd: FormData) {
   const { orgId, personId, url } = ctx(fd);
   const supabase = await createClient();
+  // 「完全に削除」：本人からの削除依頼など。回答原文・メール送信記録・操作履歴の氏名まで消す（purge_person）
+  if (fd.get("purge") === "1") {
+    const { data, error } = await supabase.rpc("purge_person", { org: orgId, person: personId });
+    if (error) redirect(`${url}?error=${encodeURIComponent(toMessage(error, "削除できませんでした（管理者のみ実行できます）。"))}`);
+    const r = data as { submissions: number; email_records: number };
+    redirect(`/orgs/${orgId}/people?ok=${encodeURIComponent(`完全に削除しました（回答の原文 ${r.submissions}件を削除、メール送信記録 ${r.email_records}件を匿名化）。`)}`);
+  }
   const { error, count } = await supabase.from("people").delete({ count: "exact" }).eq("organization_id", orgId).eq("id", personId);
   if (error || !count) redirect(`${url}?error=${encodeURIComponent(toMessage(error, "削除できませんでした（権限がない可能性があります）。"))}`);
   redirect(`/orgs/${orgId}/people?ok=${encodeURIComponent("削除しました。")}`);
