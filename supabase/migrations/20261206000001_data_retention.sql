@@ -49,12 +49,25 @@ grant execute on function public.log_operator_access(uuid, text, text, text, tex
 -- ------------------------------------------------------------
 -- 通常の削除（people の行を消す）に加えて、次も消す・匿名化する。
 --   ・回答原文（form_submissions）：この人物（と統合で取り込んだ人物）に紐づくもの、
---     および紐づけ前・確認待ちの回答のうち、この人物のメールアドレスを含むもの
+--     および紐づけ前・確認待ちの回答のうち、メールの項目がこの人物のアドレスと完全に一致するもの
+--     （本人と特定できない回答は自動では消さない）
 --   ・確認待ち回答の候補からこの人物を外す
 --   ・メール送信記録（email_recipients）：宛先と名前を匿名化（送信件数の集計は残す）
 --   ・操作履歴（audit_logs）：この人物に関する記録から氏名を消す（操作の事実は残す）
 -- 統合前の記録・連絡先・メモ・参加履歴・共有の版は、人物の削除と一緒に消える（外部キーの cascade）。
 -- 配信停止リスト（email_optouts）のアドレスは、再登録されたときに誤って送らないために残す。
+-- 未紐付けの回答が、指定したメールアドレスのどれかの本人のものか。
+-- フォームの「メール」に対応づけた項目だけを、小文字・前後の空白なしで完全一致させる。
+-- 自由記述などに書かれたアドレスや部分一致（ann@ と joann@）では本人とみなさない。
+create or replace function public.submission_has_email(conn uuid, raw jsonb, emails text[]) returns boolean
+language sql stable security definer set search_path = public, extensions as $$
+  select cardinality(emails) > 0 and exists (
+    select 1 from public.form_connections c,
+      jsonb_array_elements_text(public.map_submission(raw, c.field_mapping)->'emails') e
+    where c.id = conn and lower(btrim(e)) = any(emails))
+$$;
+revoke execute on function public.submission_has_email(uuid, jsonb, text[]) from public, anon, authenticated;
+
 create or replace function public.purge_person(org uuid, person uuid) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -87,7 +100,7 @@ begin
   delete from public.form_submissions s
     where s.organization_id = org
       and (s.person_id = person or s.person_id = any(merged)
-           or (s.person_id is null and exists (select 1 from unnest(emails) em where strpos(lower(s.raw::text), em) > 0)));
+           or (s.person_id is null and public.submission_has_email(s.connection_id, s.raw, emails)));
   get diagnostics n_sub = row_count;
 
   update public.form_submissions set candidate_person_ids = array_remove(candidate_person_ids, person)

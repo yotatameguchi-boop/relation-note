@@ -28,7 +28,7 @@ beforeAll(async () => {
   org = await newOrg(owner);
   otherOrg = await newOrg(otherOwner, "別の団体");
   await join(org, owner, editor, "editor");
-  conn = must(await owner.client.from("form_connections").insert({ organization_id: org, name: "CSV", kind: "csv", field_mapping: {} }).select("id").single()).id;
+  conn = must(await owner.client.from("form_connections").insert({ organization_id: org, name: "CSV", kind: "csv", field_mapping: { メール: "email" } }).select("id").single()).id;
 });
 
 describe("人物の完全な削除（purge_person）", () => {
@@ -43,6 +43,10 @@ describe("人物の完全な削除（purge_person）", () => {
     const othersSub = await submission(org, conn, { 名前: "残る 太郎", メール: "taro@example.org" }, other);
     // 別の人に紐づいた回答に同じアドレスが書かれていても消さない（家族の連絡先など）
     const mentionsButLinked = await submission(org, conn, { 名前: "残る 太郎", 緊急連絡先: "hanako@example.org" }, other);
+    // 部分一致（hanako@ と ohanako@）や、メール以外の項目に書かれたアドレスでは本人とみなさない
+    const lookalike = await submission(org, conn, { 名前: "似た人", メール: "ohanako@example.org" }, null, "needs_review");
+    const lookalike2 = await submission(org, conn, { 名前: "似た人2", メール: "hanako@example.org.jp" }, null, "needs_review");
+    const freeText = await submission(org, conn, { 名前: "紹介者", 備考: "hanako@example.org さんの紹介" }, null, "needs_review");
     const review = await submission(org, conn, { 名前: "どちらか" }, null, "needs_review");
     must(await admin.from("form_submissions").update({ candidate_person_ids: [target, other] }).eq("id", review));
 
@@ -60,8 +64,8 @@ describe("人物の完全な削除（purge_person）", () => {
     const r = must(await owner.client.rpc("purge_person", { org, person: target })) as Record<string, number>;
     expect(r).toMatchObject({ submissions: 2, email_records: 1, merged_people: 1 });
 
-    const subs = must(await admin.from("form_submissions").select("id, candidate_person_ids").in("id", [linked, unlinked, othersSub, mentionsButLinked, review]));
-    expect(subs.map((s) => s.id).sort()).toEqual([othersSub, mentionsButLinked, review].sort());
+    const subs = must(await admin.from("form_submissions").select("id, candidate_person_ids").in("id", [linked, unlinked, othersSub, mentionsButLinked, lookalike, lookalike2, freeText, review]));
+    expect(subs.map((s) => s.id).sort()).toEqual([othersSub, mentionsButLinked, lookalike, lookalike2, freeText, review].sort());
     expect(subs.find((s) => s.id === review)!.candidate_person_ids).toEqual([other]);
 
     const recips = must(await admin.from("email_recipients").select("person_id, email, name").eq("campaign_id", campaign));
