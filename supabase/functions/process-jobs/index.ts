@@ -332,6 +332,7 @@ async function handleRetentionNotice(db: SupabaseClient, job: Claimed) {
     await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { skipped: "no_longer_due" } });
     return;
   }
+  // 送れなかった予告は「未送信」のまま残り、翌日に送り直す。未送信の間は組織を削除しない
   const mailer = await createMailer();
   if (!mailer.configured || !n.recipients.length) {
     await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { emails: 0, skipped: mailer.configured ? "no_recipients" : "mail_not_configured" } });
@@ -348,13 +349,16 @@ async function handleRetentionNotice(db: SupabaseClient, job: Claimed) {
     await mailer.send({ to: r.email, subject: `【RelationNote】${due} に組織「${n.org_name}」のデータを削除します`, text, html, fromName: "RelationNote" });
     sent++;
   }
+  // 送信に成功した時点を記録する。削除までの猶予はここから数える
+  await rpc(db, "worker_mark_notice_sent", { job: job.job_id, p_due: n.due_at });
   await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { emails: sent, stage: n.stage } });
 }
 
-// 停止から90日たった組織の削除。ファイルを先に消し、消せなければ組織も消さない（再試行される）
+// 停止から90日たった組織の削除。先に DB で「削除中」にしてから（以後は再開できない）ファイルを消す。
+// ファイルを消せなければ組織も消さない（削除中のまま再試行される）
 async function handleOrgPurge(db: SupabaseClient, job: Claimed) {
-  const due = await rpc<boolean>(db, "worker_org_purge_check", { job: job.job_id });
-  if (!due) {
+  const started = await rpc<boolean>(db, "worker_org_purge_begin", { job: job.job_id });
+  if (!started) {
     await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { skipped: "no_longer_due" } });
     return;
   }

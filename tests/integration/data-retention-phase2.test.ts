@@ -2,8 +2,10 @@
 //   ・要配慮の項目は「要配慮情報の閲覧」権限を持つ人だけが読み書きでき、一括出力にも権限があるときだけ入る
 //   ・本人1人分のデータを、管理者が1回の操作で出力でき、出力は操作履歴に残る
 //   ・人物の保存期間は組織が選んだときだけ働き、最後の接点から期間を過ぎた人物だけを消す
-//   ・契約切れで停止した組織は、30日前・7日前の予告と、7日前の予告から7日の猶予を経て、90日後に削除される。再開すれば止まる
+//   ・契約切れで停止した組織は、30日前・7日前の予告メールの送信と、7日前の予告の送信から7日の猶予を経て、90日後に削除される。
+//     予告が届いていなければ消さない。再開すれば止まり、削除を始めた後は再開と競合しない
 import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { admin, join, must, newOrg, newUser, type TestUser } from "./helpers";
 
@@ -130,6 +132,22 @@ describe("要配慮の項目", () => {
     const logs = must(await admin.from("audit_logs").select("detail").eq("organization_id", org).eq("action", "person.export_one").eq("target_id", person));
     expect(logs.map((l) => l.detail.include_sensitive).sort()).toEqual([false, true]);
   });
+
+  it("本人1人分の出力：フォームの回答原文からも、権限がなければ要配慮の項目に対応づけた回答を除く", async () => {
+    const conn = must(await owner.client.from("form_connections").insert({
+      organization_id: org, name: "申込", kind: "csv", field_mapping: { 氏名: "full_name", アレルギー欄: "custom:allergy", 会員: "custom:member_no" },
+    }).select("id").single()).id;
+    must(await admin.from("form_submissions").insert({
+      organization_id: org, connection_id: conn, dedupe_key: randomUUID(), source: "csv", status: "linked", person_id: person,
+      raw: { 氏名: "要配慮 太郎", アレルギー欄: "落花生", 会員: "A-9", 感想: "楽しかった" },
+    }));
+    const answers = (r: Record<string, unknown>) => (r.form_submissions as { 回答: Record<string, string> }[]).find((x) => x.回答.会員 === "A-9")!.回答;
+    const full = must(await owner.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
+    expect(answers(full)).toEqual({ 氏名: "要配慮 太郎", アレルギー欄: "落花生", 会員: "A-9", 感想: "楽しかった" });
+    const limited = must(await adminNoSens.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
+    expect(answers(limited)).toEqual({ 氏名: "要配慮 太郎", 会員: "A-9", 感想: "楽しかった" });
+    expect(JSON.stringify(limited)).not.toContain("落花生");
+  });
 });
 
 describe("人物の保存期間", () => {
@@ -198,6 +216,18 @@ describe("停止中の組織の自動削除", () => {
     expect(must(await admin.from("org_retention_notices").select("stage").eq("organization_id", org3))).toEqual([]);
   });
 
+  const notices = async (o: string) =>
+    must(await admin.from("org_retention_notices").select("stage, notified_at, due_at").eq("organization_id", o).order("stage"));
+  // ワーカーが予告メールを送った（送信成功）ことにする
+  const sendNotice = async (job: { id: string }) => {
+    const n = must(await admin.rpc("worker_retention_notice", { job: job.id })) as { due_at: string };
+    must(await admin.rpc("worker_mark_notice_sent", { job: job.id, p_due: n.due_at }));
+  };
+  const queuedNotices = async (o: string) => (await jobsOf(o, "retention_notice")).filter((j) => j.status === "queued");
+  const finish = async (jobs: { id: string; msg_id: number }[]) => {
+    for (const j of jobs) must(await admin.rpc("worker_complete", { job: j.id, msg: j.msg_id, job_result: {} }));
+  };
+
   it("30日前・7日前に1回ずつ予告し、メンバーが予告を見られる", async () => {
     suspend(org3, 61);
     must(await admin.rpc("process_suspended_orgs"));
@@ -205,6 +235,11 @@ describe("停止中の組織の自動削除", () => {
     expect((await jobsOf(org3, "retention_notice")).map((j) => j.payload.stage)).toEqual(["30d"]);
     expect(must(await editor.client.from("org_retention_notices").select("stage").eq("organization_id", org3))).toEqual([]); // メンバーでない
     expect(must(await owner.client.from("org_retention_notices").select("stage").eq("organization_id", org3))).toEqual([{ stage: "30d" }]);
+    await sendNotice((await jobsOf(org3, "retention_notice"))[0]);
+    await finish(await queuedNotices(org3));
+    // 送信済みの予告は送り直さない
+    must(await admin.rpc("process_suspended_orgs"));
+    expect(await queuedNotices(org3)).toEqual([]);
 
     suspend(org3, 84);
     must(await admin.rpc("process_suspended_orgs"));
@@ -213,10 +248,27 @@ describe("停止中の組織の自動削除", () => {
     expect(n).toMatchObject({ stage: "7d", still_due: true, org_name: "停止中の団体" });
     expect((n.recipients as { email: string }[]).map((r) => r.email)).toEqual([owner.email]);
     expect((await owner.client.rpc("worker_retention_notice", { job: (await jobsOf(org3, "retention_notice"))[1].id })).error).not.toBeNull();
+    expect((await owner.client.rpc("worker_mark_notice_sent", { job: (await jobsOf(org3, "retention_notice"))[1].id, p_due: new Date().toISOString() })).error).not.toBeNull();
   });
 
-  it("90日を過ぎても、7日前の予告から7日たつまでは削除しない", async () => {
-    suspend(org3, 95);
+  it("予告メールを送れていない（メール未設定・失敗）間は、期限を過ぎても削除せず、翌日に送り直す", async () => {
+    // 7日前の予告は登録されたが、ワーカーが送れずに終わった
+    await finish(await queuedNotices(org3));
+    expect((await notices(org3)).find((x) => x.stage === "7d")!.notified_at).toBeNull();
+    suspend(org3, 120);
+    sql(`update public.org_retention_notices set created_at = now() - interval '30 days' where organization_id = '${org3}' and stage = '7d';`);
+    must(await admin.rpc("process_suspended_orgs"));
+    expect(await jobsOf(org3, "org_purge")).toEqual([]);
+    // 送り直しのジョブが1件だけ入る
+    must(await admin.rpc("process_suspended_orgs"));
+    const retry = await queuedNotices(org3);
+    expect(retry.map((j) => j.payload.stage)).toEqual(["7d"]);
+
+    // 送れた時点から7日数える。予告に書く日付も送信から7日以上あと
+    await sendNotice(retry[0]);
+    await finish(retry);
+    const sent = (await notices(org3)).find((x) => x.stage === "7d")!;
+    expect(new Date(sent.due_at).getTime() - new Date(sent.notified_at!).getTime()).toBeGreaterThanOrEqual(7 * 86400_000 - 1000);
     must(await admin.rpc("process_suspended_orgs"));
     expect(await jobsOf(org3, "org_purge")).toEqual([]);
     sql(`update public.org_retention_notices set notified_at = now() - interval '8 days' where organization_id = '${org3}' and stage = '7d';`);
@@ -225,24 +277,69 @@ describe("停止中の組織の自動削除", () => {
     expect(await jobsOf(org3, "org_purge")).toHaveLength(1);
   });
 
-  it("削除の直前に再開していたら消さない", async () => {
+  it("30日前の予告が未送信なら、7日前の予告が済んでいても削除しない", async () => {
+    const o = await newOrg(owner, "予告未送信の団体");
+    suspend(o, 120);
+    must(await admin.rpc("process_suspended_orgs"));
+    const js = await jobsOf(o, "retention_notice");
+    expect(js.map((j) => j.payload.stage).sort()).toEqual(["30d", "7d"]);
+    const n7 = js.find((j) => j.payload.stage === "7d")!;
+    await sendNotice(n7);
+    await finish(await queuedNotices(o));
+    sql(`update public.org_retention_notices set notified_at = now() - interval '8 days' where organization_id = '${o}' and stage = '7d';`);
+    must(await admin.rpc("process_suspended_orgs"));
+    expect(await jobsOf(o, "org_purge")).toEqual([]);
+    await finish(await queuedNotices(o));
+    must(await admin.from("organizations").delete().eq("id", o));
+  });
+
+  it("削除の直前に再開していたら、削除を始めず消さない", async () => {
     const [job] = await jobsOf(org3, "org_purge");
     must(await admin.from("organizations").update({ status: "active", billing_suspended: false }).eq("id", org3));
-    expect(must(await admin.rpc("worker_org_purge_check", { job: job.id }))).toBe(false);
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(false);
+    expect(must(await admin.from("organizations").select("purge_started_at").eq("id", org3).single()).purge_started_at).toBeNull();
     expect(must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }))).toBe("skipped");
     expect((await admin.from("organizations").select("id").eq("id", org3)).data).toHaveLength(1);
+  });
+
+  it("削除を始めた組織は、契約が再開しても再開しない（ファイルを消し始めた組織を残さない）", async () => {
+    const o = await newOrg(owner, "削除中の団体");
+    suspend(o, 100);
+    sql(`insert into public.org_retention_notices (organization_id, stage, due_at, notified_at) values
+         ('${o}', '30d', now(), now() - interval '40 days'), ('${o}', '7d', now(), now() - interval '8 days');`);
+    must(await admin.rpc("process_suspended_orgs"));
+    const [job] = await jobsOf(o, "org_purge");
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(true);
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(true); // 再試行でも true
+    // 支払いが再開しても、契約からの再開処理は削除中の組織を触らない
+    must(await admin.from("organizations").update({ subscription_status: "active" }).eq("id", o));
+    expect(must(await admin.rpc("refresh_org_access", { org: o }))).toBe("deleting");
+    // 直接の再開も拒否する
+    expect((await admin.from("organizations").update({ status: "active", billing_suspended: false }).eq("id", o)).error).not.toBeNull();
+    expect(must(await admin.from("organizations").select("status").eq("id", o).single()).status).toBe("suspended");
+    expect(must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }))).toBe("deleted");
+    expect((await admin.from("organizations").select("id").eq("id", o)).data).toEqual([]);
   });
 
   it("期限を過ぎた組織を削除し、削除の記録を残す。利用者からは呼べない", async () => {
     suspend(org3, 100);
     must(await admin.rpc("process_suspended_orgs")); // 再開で予告が消えたので、予告からやり直し
     expect(await jobsOf(org3, "org_purge")).toHaveLength(1); // 先ほどの（消さなかった）分だけ
+    for (const j of await queuedNotices(org3)) await sendNotice(j);
+    await finish(await queuedNotices(org3));
     sql(`update public.org_retention_notices set notified_at = now() - interval '8 days' where organization_id = '${org3}';`);
     must(await admin.rpc("process_suspended_orgs"));
     const job = (await jobsOf(org3, "org_purge")).find((j) => j.status === "queued")!;
     expect((await owner.client.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 })).error).not.toBeNull();
-    expect(must(await admin.rpc("worker_org_purge_check", { job: job.id }))).toBe(true);
-    expect(must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 3 }))).toBe("deleted");
+    expect((await owner.client.rpc("worker_org_purge_begin", { job: job.id })).error).not.toBeNull();
+    // 削除を始めていなければ消さない
+    expect(must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }))).toBe("skipped");
+    const job2 = (await jobsOf(org3, "org_purge")).length;
+    must(await admin.rpc("process_suspended_orgs"));
+    const again = (await jobsOf(org3, "org_purge")).find((j) => j.status === "queued")!;
+    expect((await jobsOf(org3, "org_purge")).length).toBe(job2 + 1);
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: again.id }))).toBe(true);
+    expect(must(await admin.rpc("worker_purge_org", { job: again.id, msg: again.msg_id, p_files: 3 }))).toBe("deleted");
     expect((await admin.from("organizations").select("id").eq("id", org3)).data).toEqual([]);
     expect((await admin.from("people").select("id").eq("organization_id", org3)).data).toEqual([]);
     expect(must(await admin.from("org_deletion_log").select("reason, files").eq("organization_id", org3))).toEqual([{ reason: "suspended_90_days", files: 3 }]);

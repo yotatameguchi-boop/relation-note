@@ -224,7 +224,7 @@ begin
   delete from public.form_submissions s
     where s.organization_id = org
       and (s.person_id = person or s.person_id = any(merged)
-           or (s.person_id is null and exists (select 1 from unnest(emails) em where strpos(lower(s.raw::text), em) > 0)));
+           or (s.person_id is null and public.submission_has_email(s.connection_id, s.raw, emails)));
   get diagnostics n_sub = row_count;
   update public.form_submissions set candidate_person_ids = array_remove(candidate_person_ids, person)
     where organization_id = org and person = any(candidate_person_ids);
@@ -257,6 +257,15 @@ end $$;
 -- 2. 本人1人分のデータの出力（開示請求）
 -- ------------------------------------------------------------
 -- 管理者のみ。要配慮の項目は「要配慮情報の閲覧」の権限があるときだけ含める。出力したことを操作履歴に残す（氏名は残さない）
+-- フォームの項目のうち、要配慮の追加項目に対応づけたもの（回答原文から除くため）
+create or replace function public.sensitive_form_keys(org uuid, mapping jsonb) returns text[]
+language sql stable security definer set search_path = public, extensions as $$
+  select coalesce(array_agg(m.key), '{}') from jsonb_each_text(coalesce(mapping, '{}')) m
+  join public.custom_field_definitions d on d.organization_id = org and d.entity = 'person' and d.sensitive
+   and m.value = 'custom:' || d.key
+$$;
+revoke execute on function public.sensitive_form_keys(uuid, jsonb) from public, anon, authenticated;
+
 create or replace function public.export_person_data(org uuid, person uuid) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -302,7 +311,7 @@ begin
     'companies', (select coalesce(jsonb_agg(jsonb_build_object('企業', c.name, '役職', l.title, '部署', l.department)), '[]')
                   from public.person_company_links l join public.companies c on c.organization_id = org and c.id = l.company_id
                   where l.organization_id = org and l.person_id = person),
-    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', s.raw) order by s.received_at), '[]')
+    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', case when sens then s.raw else s.raw - public.sensitive_form_keys(org, fc.field_mapping) end) order by s.received_at), '[]')
                          from public.form_submissions s join public.form_connections fc on fc.organization_id = org and fc.id = s.connection_id
                          where s.organization_id = org and s.person_id = person),
     'emails', (select coalesce(jsonb_agg(jsonb_build_object('配信', ec.name, '件名', ec.subject, '宛先', r2.email, '状態', r2.status, '送信', r2.sent_at, '開封', r2.opened_at) order by r2.sent_at), '[]')
@@ -396,14 +405,17 @@ revoke execute on function public.purge_inactive_people(int) from public, anon, 
 -- 4. 停止中の組織の自動削除（規約 第8条：停止後90日）
 -- ------------------------------------------------------------
 alter table public.organizations add column suspended_at timestamptz;
+-- 削除を始めた日時。入ったら再開できない（ストレージを消し始めた組織を残さないため）
+alter table public.organizations add column purge_started_at timestamptz;
 -- 既に停止中の組織は、この変更の反映日から数える（さかのぼって消さない）
 update public.organizations set suspended_at = now() where status = 'suspended';
 
 create table public.org_retention_notices (
   organization_id uuid not null references public.organizations(id) on delete cascade,
   stage text not null check (stage in ('30d', '7d')),
-  due_at timestamptz not null,
-  notified_at timestamptz not null default now(),
+  due_at timestamptz not null,               -- 予告に書いた削除日（送信時に確定）
+  created_at timestamptz not null default now(),
+  notified_at timestamptz,                   -- 予告メールの送信に成功した日時。未送信・失敗の間は null
   primary key (organization_id, stage)
 );
 alter table public.org_retention_notices enable row level security;
@@ -438,6 +450,48 @@ end $$;
 create trigger organizations_suspended_at before update of status on public.organizations
   for each row execute function public.trg_org_suspended_at();
 
+-- 削除を始めた組織は、停止中のまま変えられない
+create or replace function public.trg_org_purge_lock() returns trigger
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if old.purge_started_at is not null
+     and (new.purge_started_at is null or new.status <> 'suspended' or not new.billing_suspended) then
+    raise exception 'org_being_deleted' using errcode = 'P0001';
+  end if;
+  return new;
+end $$;
+create trigger organizations_purge_lock before update on public.organizations
+  for each row execute function public.trg_org_purge_lock();
+
+-- 契約の状態からの再開・停止：削除を始めた組織は触らない（行ロックで削除の開始と順番に処理される）
+create or replace function public.refresh_org_access(org uuid) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  o public.organizations;
+  usable boolean;
+begin
+  select * into o from public.organizations where id = org for update;
+  if o.id is null or o.status = 'cancelled' then return null; end if;
+  if o.purge_started_at is not null then return 'deleting'; end if;
+  usable := case o.subscription_status
+    when 'active' then true
+    when 'complimentary' then true
+    when 'trialing' then o.trial_ends_at > now()
+    -- 支払いの失敗は、Stripe の再請求期間中は使えるままにする
+    when 'past_due' then coalesce(o.current_period_end, now()) + interval '14 days' > now()
+    when 'canceled' then coalesce(o.current_period_end, now()) > now()
+    else false
+  end;
+  if usable and o.status = 'suspended' and o.billing_suspended then
+    update public.organizations set status = 'active', billing_suspended = false where id = org;
+    return 'active';
+  elsif not usable and o.status = 'active' then
+    update public.organizations set status = 'suspended', billing_suspended = true where id = org;
+    return 'suspended';
+  end if;
+  return o.status;
+end $$;
+
 alter table public.jobs drop constraint jobs_kind_check;
 alter table public.jobs add constraint jobs_kind_check
   check (kind in ('process_submissions', 'photo_analysis', 'export_people', 'send_campaign', 'send_test_email', 'task_digest',
@@ -452,7 +506,8 @@ $$;
 revoke execute on function public.org_deletion_due(uuid) from public, anon, authenticated;   -- 画面は organizations.suspended_at から計算する
 
 -- 毎日：予告の登録（30日前・7日前）と、削除ジョブの登録
--- 削除するのは、期限を過ぎ、2回の予告が済み、7日前の予告から7日以上たったものだけ
+-- 削除するのは、期限を過ぎ、2回の予告メールの送信に成功し、7日前の予告の送信から7日以上たったものだけ
+-- （メールが届いていない組織は消さない）
 create or replace function public.process_suspended_orgs() returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -470,12 +525,17 @@ begin
          and not exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = st) then
         -- 予告に書く日付：本来の期限。予告が遅れた（期限間近・期限切れで始まった）ときは、予告から7日後
         insert into public.org_retention_notices (organization_id, stage, due_at) values (o.id, st, greatest(due, now() + interval '7 days'));
-        perform public.enqueue_job(o.id, 'retention_notice', null, jsonb_build_object('stage', st, 'due_at', greatest(due, now() + interval '7 days')));
+      end if;
+      -- 未送信の予告は、送信待ちのジョブがなければ登録する（メール未設定・失敗のときは翌日に送り直す）
+      if exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = st and notified_at is null)
+         and not exists (select 1 from public.jobs where organization_id = o.id and kind = 'retention_notice'
+                         and payload->>'stage' = st and status in ('queued', 'running')) then
+        perform public.enqueue_job(o.id, 'retention_notice', null, jsonb_build_object('stage', st));
         n_notice := n_notice + 1;
       end if;
     end loop;
     if now() >= due
-       and exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = '30d')
+       and exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = '30d' and notified_at is not null)
        and exists (select 1 from public.org_retention_notices where organization_id = o.id and stage = '7d' and notified_at <= now() - interval '7 days')
        and not exists (select 1 from public.jobs where organization_id = o.id and kind = 'org_purge' and status in ('queued', 'running')) then
       perform public.enqueue_job(o.id, 'org_purge', null, jsonb_build_object('due_at', due));
@@ -490,8 +550,12 @@ revoke execute on function public.process_suspended_orgs() from public, anon, au
 create or replace function public.worker_retention_notice(job uuid) returns jsonb
 language sql stable security definer set search_path = public, extensions as $$
   select jsonb_build_object(
-    'org_id', o.id, 'org_name', o.name, 'stage', j.payload->>'stage', 'due_at', j.payload->>'due_at',
-    'still_due', public.org_deletion_due(o.id) is not null,
+    'org_id', o.id, 'org_name', o.name, 'stage', j.payload->>'stage',
+    -- 削除は送信から7日以上あとになるので、それより早い日付は書かない
+    'due_at', greatest(public.org_deletion_due(o.id), now() + interval '7 days'),
+    'still_due', public.org_deletion_due(o.id) is not null
+                 and exists (select 1 from public.org_retention_notices n where n.organization_id = o.id
+                             and n.stage = j.payload->>'stage' and n.notified_at is null),
     'recipients', coalesce((select jsonb_agg(jsonb_build_object('email', u.email, 'name', u.display_name))
                             from public.memberships m join public.users u on u.id = m.user_id
                             where m.organization_id = o.id and m.role in ('owner', 'admin')), '[]'))
@@ -499,12 +563,32 @@ language sql stable security definer set search_path = public, extensions as $$
   where j.id = job and j.kind = 'retention_notice'
 $$;
 
--- 削除の直前確認（ファイルを消す前に呼ぶ）。再開した組織などは消さない
-create or replace function public.worker_org_purge_check(job uuid) returns boolean
-language sql stable security definer set search_path = public, extensions as $$
-  select coalesce(public.org_deletion_due(j.organization_id) <= now(), false)
-  from public.jobs j where j.id = job and j.kind = 'org_purge'
+-- 予告メールの送信に成功したことを記録する（少なくとも1人に届いたとき、ワーカーが呼ぶ）
+create or replace function public.worker_mark_notice_sent(job uuid, p_due timestamptz) returns void
+language sql security definer set search_path = public, extensions as $$
+  update public.org_retention_notices n set notified_at = now(), due_at = p_due
+  from public.jobs j
+  where j.id = job and j.kind = 'retention_notice'
+    and n.organization_id = j.organization_id and n.stage = j.payload->>'stage' and n.notified_at is null
 $$;
+
+-- 削除の開始（ファイルを消す前に呼ぶ）。まだ削除の条件を満たしていれば「削除中」にして true を返す。
+-- 1つの UPDATE で確認と遷移を行うので、契約の再開（refresh_org_access の行ロック）とは必ずどちらかが先になる。
+-- 再開が先なら条件を満たさず false。削除が先なら、以後の再開は拒否される。再試行のときは true のまま。
+create or replace function public.worker_org_purge_begin(job uuid) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  org uuid;
+  n int;
+begin
+  select j.organization_id into org from public.jobs j where j.id = job and j.kind = 'org_purge';
+  if org is null then return false; end if;
+  update public.organizations set purge_started_at = coalesce(purge_started_at, now())
+    where id = org and status = 'suspended' and billing_suspended and suspended_at is not null
+      and (purge_started_at is not null or suspended_at + interval '90 days' <= now());
+  get diagnostics n = row_count;
+  return n > 0;
+end $$;
 
 -- 組織を削除する。ジョブの行も組織と一緒に消えるので、キューのメッセージを先に片付ける
 create or replace function public.worker_purge_org(job uuid, msg bigint, p_files int) returns text
@@ -515,8 +599,9 @@ declare
 begin
   select j.organization_id into org from public.jobs j where j.id = job and j.kind = 'org_purge';
   if org is null then return 'missing'; end if;
-  if not coalesce(public.org_deletion_due(org) <= now(), false) then
-    perform public.worker_complete(job, msg, jsonb_build_object('skipped', 'no_longer_due'));
+  -- 削除を始めた（worker_org_purge_begin が true を返した）組織だけを消す
+  if not exists (select 1 from public.organizations where id = org and purge_started_at is not null) then
+    perform public.worker_complete(job, msg, jsonb_build_object('skipped', 'not_started'));
     return 'skipped';
   end if;
   select suspended_at into sus from public.organizations where id = org;
@@ -529,7 +614,7 @@ end $$;
 do $$
 declare f text;
 begin
-  foreach f in array array['worker_retention_notice(uuid)', 'worker_org_purge_check(uuid)', 'worker_purge_org(uuid, bigint, int)'] loop
+  foreach f in array array['worker_retention_notice(uuid)', 'worker_mark_notice_sent(uuid, timestamptz)', 'worker_org_purge_begin(uuid)', 'worker_purge_org(uuid, bigint, int)'] loop
     execute format('revoke execute on function public.%s from public, anon, authenticated', f);
     execute format('grant execute on function public.%s to service_role', f);
   end loop;
