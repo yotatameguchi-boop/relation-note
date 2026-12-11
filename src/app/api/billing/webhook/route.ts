@@ -20,6 +20,13 @@ export async function POST(req: Request) {
   const db = createAdminClient();
   const obj = event.data.object;
 
+  // 決済画面の結果が確定したら「決済の手続き中」の保留を解く（停止組織の削除を止めている）
+  if (event.type === "checkout.session.completed" || event.type === "checkout.session.expired") {
+    const { error } = await db.rpc("close_checkout_session", { sid: obj.id as string, p_outcome: event.type === "checkout.session.completed" ? "completed" : "expired" });
+    if (error) return NextResponse.json({ error: "internal_error" }, { status: 500 });
+    if (event.type === "checkout.session.expired") return NextResponse.json({ status: "ok" });
+  }
+
   // 通知の順序は保証されないため、本文の状態ではなく Stripe から最新の契約を取り直して反映する
   // 請求書の契約IDは API の版によって位置が違う（2025-03 以降は parent.subscription_details 側）
   const parent = obj.parent as { subscription_details?: { subscription?: string } } | undefined;

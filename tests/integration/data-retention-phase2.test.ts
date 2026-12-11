@@ -133,20 +133,31 @@ describe("要配慮の項目", () => {
     expect(logs.map((l) => l.detail.include_sensitive).sort()).toEqual([false, true]);
   });
 
-  it("本人1人分の出力：フォームの回答原文からも、権限がなければ要配慮の項目に対応づけた回答を除く", async () => {
+  it("本人1人分の出力：権限がなければフォームの回答原文を載せない（あとで項目の対応づけを外しても同じ）", async () => {
     const conn = must(await owner.client.from("form_connections").insert({
       organization_id: org, name: "申込", kind: "csv", field_mapping: { 氏名: "full_name", アレルギー欄: "custom:allergy", 会員: "custom:member_no" },
     }).select("id").single()).id;
-    must(await admin.from("form_submissions").insert({
+    const sub = must(await admin.from("form_submissions").insert({
       organization_id: org, connection_id: conn, dedupe_key: randomUUID(), source: "csv", status: "linked", person_id: person,
       raw: { 氏名: "要配慮 太郎", アレルギー欄: "落花生", 会員: "A-9", 感想: "楽しかった" },
-    }));
-    const answers = (r: Record<string, unknown>) => (r.form_submissions as { 回答: Record<string, string> }[]).find((x) => x.回答.会員 === "A-9")!.回答;
+    }).select("received_at").single());
+    type Sub = { フォーム: string; 受付: string; 回答: unknown };
+    const subsOf = (r: Record<string, unknown>) => (r.form_submissions as Sub[]).filter((x) => x.フォーム === "申込");
     const full = must(await owner.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
-    expect(answers(full)).toEqual({ 氏名: "要配慮 太郎", アレルギー欄: "落花生", 会員: "A-9", 感想: "楽しかった" });
-    const limited = must(await adminNoSens.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
-    expect(answers(limited)).toEqual({ 氏名: "要配慮 太郎", 会員: "A-9", 感想: "楽しかった" });
-    expect(JSON.stringify(limited)).not.toContain("落花生");
+    expect(subsOf(full)[0].回答).toEqual({ 氏名: "要配慮 太郎", アレルギー欄: "落花生", 会員: "A-9", 感想: "楽しかった" });
+
+    const check = async () => {
+      const limited = must(await adminNoSens.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
+      const [x] = subsOf(limited);
+      expect(new Date(x.受付).getTime()).toBe(new Date(sub.received_at).getTime());
+      expect(typeof x.回答).toBe("string"); // 原文の代わりに、省いた旨の説明
+      expect(JSON.stringify(limited)).not.toContain("落花生");
+      expect(JSON.stringify(limited)).not.toContain("楽しかった");
+    };
+    await check();
+    // 使わなくなった質問の対応づけを外しても、権限のない人の書類に原文は載らない
+    must(await owner.client.from("form_connections").update({ field_mapping: { 氏名: "full_name" } }).eq("id", conn));
+    await check();
   });
 });
 
@@ -319,6 +330,46 @@ describe("停止中の組織の自動削除", () => {
     expect(must(await admin.from("organizations").select("status").eq("id", o).single()).status).toBe("suspended");
     expect(must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }))).toBe("deleted");
     expect((await admin.from("organizations").select("id").eq("id", o)).data).toEqual([]);
+  });
+
+  it("決済画面を発行した組織は、結果が確定するまで削除を始めない", async () => {
+    const o = await newOrg(owner, "決済中の団体");
+    suspend(o, 100);
+    sql(`insert into public.org_retention_notices (organization_id, stage, due_at, notified_at) values
+         ('${o}', '30d', now(), now() - interval '40 days'), ('${o}', '7d', now(), now() - interval '8 days');`);
+    // 利用者からは呼べない
+    expect((await owner.client.rpc("begin_checkout", { org: o, session_expires: new Date().toISOString() })).error).not.toBeNull();
+    const rid = must(await admin.rpc("begin_checkout", { org: o, session_expires: new Date(Date.now() + 3600e3).toISOString() })) as string;
+    must(await admin.rpc("attach_checkout_session", { rid, sid: "cs_test_hold" }));
+    must(await admin.rpc("process_suspended_orgs"));
+    const [job] = await jobsOf(o, "org_purge");
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(false);
+
+    // 決済画面が失効した（通知）→ 保留が解け、削除を始められる
+    must(await admin.rpc("close_checkout_session", { sid: "cs_test_hold", p_outcome: "expired" }));
+    expect(must(await admin.from("organizations").select("checkout_hold_until").eq("id", o).single()).checkout_hold_until).toBeNull();
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(true);
+
+    // 削除を始めた組織には、新しい決済画面を発行しない
+    expect(await admin.rpc("begin_checkout", { org: o, session_expires: new Date(Date.now() + 3600e3).toISOString() }).then((r) => r.data)).toBeNull();
+    must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }));
+  });
+
+  it("通知が来ないまま決済画面の期限から3日たてば、保留は切れる。発行に失敗した分は保留しない", async () => {
+    const o = await newOrg(owner, "通知なしの団体");
+    suspend(o, 100);
+    const failed = must(await admin.rpc("begin_checkout", { org: o, session_expires: new Date(Date.now() + 3600e3).toISOString() })) as string;
+    must(await admin.rpc("attach_checkout_session", { rid: failed, sid: null }));
+    expect(must(await admin.from("organizations").select("checkout_hold_until").eq("id", o).single()).checkout_hold_until).toBeNull();
+
+    must(await admin.rpc("begin_checkout", { org: o, session_expires: new Date(Date.now() + 3600e3).toISOString() }));
+    sql(`update public.organizations set checkout_hold_until = now() - interval '1 minute' where id = '${o}';`);
+    sql(`insert into public.org_retention_notices (organization_id, stage, due_at, notified_at) values
+         ('${o}', '30d', now(), now() - interval '40 days'), ('${o}', '7d', now(), now() - interval '8 days');`);
+    must(await admin.rpc("process_suspended_orgs"));
+    const [job] = await jobsOf(o, "org_purge");
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(true);
+    must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }));
   });
 
   it("期限を過ぎた組織を削除し、削除の記録を残す。利用者からは呼べない", async () => {

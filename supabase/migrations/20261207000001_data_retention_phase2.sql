@@ -257,15 +257,6 @@ end $$;
 -- 2. 本人1人分のデータの出力（開示請求）
 -- ------------------------------------------------------------
 -- 管理者のみ。要配慮の項目は「要配慮情報の閲覧」の権限があるときだけ含める。出力したことを操作履歴に残す（氏名は残さない）
--- フォームの項目のうち、要配慮の追加項目に対応づけたもの（回答原文から除くため）
-create or replace function public.sensitive_form_keys(org uuid, mapping jsonb) returns text[]
-language sql stable security definer set search_path = public, extensions as $$
-  select coalesce(array_agg(m.key), '{}') from jsonb_each_text(coalesce(mapping, '{}')) m
-  join public.custom_field_definitions d on d.organization_id = org and d.entity = 'person' and d.sensitive
-   and m.value = 'custom:' || d.key
-$$;
-revoke execute on function public.sensitive_form_keys(uuid, jsonb) from public, anon, authenticated;
-
 create or replace function public.export_person_data(org uuid, person uuid) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -311,7 +302,7 @@ begin
     'companies', (select coalesce(jsonb_agg(jsonb_build_object('企業', c.name, '役職', l.title, '部署', l.department)), '[]')
                   from public.person_company_links l join public.companies c on c.organization_id = org and c.id = l.company_id
                   where l.organization_id = org and l.person_id = person),
-    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', case when sens then s.raw else s.raw - public.sensitive_form_keys(org, fc.field_mapping) end) order by s.received_at), '[]')
+    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', case when sens then s.raw else to_jsonb('（要配慮情報の閲覧の権限がないため、回答の原文は含めていません）'::text) end) order by s.received_at), '[]')
                          from public.form_submissions s join public.form_connections fc on fc.organization_id = org and fc.id = s.connection_id
                          where s.organization_id = org and s.person_id = person),
     'emails', (select coalesce(jsonb_agg(jsonb_build_object('配信', ec.name, '件名', ec.subject, '宛先', r2.email, '状態', r2.status, '送信', r2.sent_at, '開封', r2.opened_at) order by r2.sent_at), '[]')
@@ -407,6 +398,77 @@ revoke execute on function public.purge_inactive_people(int) from public, anon, 
 alter table public.organizations add column suspended_at timestamptz;
 -- 削除を始めた日時。入ったら再開できない（ストレージを消し始めた組織を残さないため）
 alter table public.organizations add column purge_started_at timestamptz;
+-- Stripe の決済画面を発行してから、結果が確定するまでの保留期限。この間は削除を始めない
+alter table public.organizations add column checkout_hold_until timestamptz;
+
+-- 発行した決済画面（Checkout セッション）。完了・失効の通知で閉じる
+create table public.org_checkout_sessions (
+  id uuid primary key default gen_random_uuid(),
+  organization_id uuid not null references public.organizations(id) on delete cascade,
+  session_id text unique,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  closed_at timestamptz,
+  outcome text
+);
+alter table public.org_checkout_sessions enable row level security;
+revoke all on public.org_checkout_sessions from public, anon, authenticated;
+
+-- 決済画面を発行する前に呼ぶ（サーバーのみ）。削除を始めた組織には発行させない。
+-- 組織の行を更新して保留期限を入れるので、削除の開始（worker_org_purge_begin の UPDATE）とは必ずどちらかが先になる。
+-- 保留は「決済画面の期限 + Stripe が通知を再送する最大3日」。完了・失効の通知が来れば早めに解く。
+create or replace function public.begin_checkout(org uuid, session_expires timestamptz) returns uuid
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  rid uuid;
+  hold timestamptz := session_expires + interval '3 days';
+begin
+  update public.organizations set checkout_hold_until = greatest(coalesce(checkout_hold_until, hold), hold)
+    where id = org and purge_started_at is null;
+  if not found then return null; end if;
+  insert into public.org_checkout_sessions (organization_id, expires_at) values (org, session_expires) returning id into rid;
+  return rid;
+end $$;
+
+-- 発行できた決済画面のIDを記録する。発行に失敗したときは session_id なしで閉じる
+create or replace function public.attach_checkout_session(rid uuid, sid text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if sid is null then
+    perform public.close_checkout_session_row(rid, 'create_failed');
+  else
+    update public.org_checkout_sessions set session_id = sid where id = rid;
+  end if;
+end $$;
+
+create or replace function public.close_checkout_session_row(rid uuid, p_outcome text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare org uuid;
+begin
+  update public.org_checkout_sessions set closed_at = now(), outcome = p_outcome
+    where id = rid and closed_at is null returning organization_id into org;
+  if org is null then return; end if;
+  -- 開いている決済画面が残っていれば、その保留期限まで。なければ保留を解く
+  update public.organizations set checkout_hold_until =
+    (select max(expires_at) + interval '3 days' from public.org_checkout_sessions where organization_id = org and closed_at is null)
+    where id = org and purge_started_at is null;
+end $$;
+
+-- Stripe の通知（checkout.session.completed / expired）から呼ぶ
+create or replace function public.close_checkout_session(sid text, p_outcome text) returns void
+language sql security definer set search_path = public, extensions as $$
+  select public.close_checkout_session_row(id, p_outcome) from public.org_checkout_sessions where session_id = sid
+$$;
+
+do $$
+declare f text;
+begin
+  foreach f in array array['begin_checkout(uuid, timestamptz)', 'attach_checkout_session(uuid, text)',
+                           'close_checkout_session_row(uuid, text)', 'close_checkout_session(text, text)'] loop
+    execute format('revoke execute on function public.%s from public, anon, authenticated', f);
+    execute format('grant execute on function public.%s to service_role', f);
+  end loop;
+end $$;
 -- 既に停止中の組織は、この変更の反映日から数える（さかのぼって消さない）
 update public.organizations set suspended_at = now() where status = 'suspended';
 
@@ -583,9 +645,11 @@ declare
 begin
   select j.organization_id into org from public.jobs j where j.id = job and j.kind = 'org_purge';
   if org is null then return false; end if;
+  -- 決済の手続き中（保留期限内）は始めない。保留期限は組織の行にあるので、発行（begin_checkout）とは順番に処理される
   update public.organizations set purge_started_at = coalesce(purge_started_at, now())
     where id = org and status = 'suspended' and billing_suspended and suspended_at is not null
-      and (purge_started_at is not null or suspended_at + interval '90 days' <= now());
+      and (purge_started_at is not null
+           or (suspended_at + interval '90 days' <= now() and (checkout_hold_until is null or checkout_hold_until <= now())));
   get diagnostics n = row_count;
   return n > 0;
 end $$;

@@ -43,4 +43,10 @@ describe("停止中の組織の削除予定日", () => {
     expect(early.tone).toBe("notice-warn");
     expect(billingNotice(base, true, Date.parse("2026-12-10T00:00:00Z"))!.tone).toBe("notice-danger");
   });
+  it("削除を始めた組織には、申し込みで再開できるとは書かない", () => {
+    const n = billingNotice({ ...base, purge_started_at: "2026-12-31T00:00:00Z" }, true, Date.parse("2026-12-31T01:00:00Z"))!;
+    expect(n.text).toContain("削除を始めています");
+    expect(n.text).not.toContain("お申し込みいただくと");
+    expect(n.link).toBe(false);
+  });
 });

@@ -9,6 +9,8 @@ export type OrgBilling = {
   current_period_end: string | null;
   cancel_at_period_end: boolean;
   suspended_at?: string | null;
+  /** 停止から90日を過ぎて削除を始めた日時（以後は再開できない） */
+  purge_started_at?: string | null;
 };
 
 const DAY = 86400e3;
@@ -56,6 +58,10 @@ export const BILLING_EVENT_LABEL: Record<string, string> = {
 /** 画面上部に出すお知らせ。出す必要がなければ null */
 export function billingNotice(b: OrgBilling, owner: boolean, now = nowMs()) {
   const link = owner;
+  if (b.status === "suspended" && b.billing_suspended && b.purge_started_at) {
+    return { tone: "notice-danger", suspended: true, link: false,
+      text: "停止から90日を過ぎたため、この組織のデータの削除を始めています。お申し込みによる再開はできません。" };
+  }
   if (b.status === "suspended" && b.billing_suspended) {
     const why = b.subscription_status === "trialing" ? "無料期間が終了しました" : b.subscription_status === "canceled" ? "契約期間が終了しました" : "お支払いが確認できていません";
     const due = orgDeletionDue(b);
