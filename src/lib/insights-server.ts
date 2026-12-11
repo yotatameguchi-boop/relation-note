@@ -4,9 +4,10 @@ import { chartKind, rangeBounds, shapeResult, type FieldDef, type Row, type Shap
 
 export type FieldWithOptions = FieldDef & { options: string[] };
 
+// 要配慮の項目はグラフ分析に出さない（値は別の表にあり、集計の対象にもならない）
 export async function loadFields(supabase: SupabaseClient, orgId: string): Promise<FieldWithOptions[]> {
   const { data } = await supabase.from("custom_field_definitions").select("key, label, field_type, options")
-    .eq("organization_id", orgId).eq("entity", "person").eq("archived", false).order("position");
+    .eq("organization_id", orgId).eq("entity", "person").eq("archived", false).eq("sensitive", false).order("position");
   return (data ?? []) as FieldWithOptions[];
 }
 

@@ -18,7 +18,7 @@ export default async function OrgLayout({ children, params }: { children: React.
   const [{ data: usage }, { data: taskCounts }, { data: billing }] = await Promise.all([
     supabase.rpc("org_usage", { org: orgId }),
     supabase.rpc("my_task_counts", { org: orgId }),
-    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end").eq("id", orgId).single(),
+    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, suspended_at, purge_started_at").eq("id", orgId).single(),
   ]);
   const bill = billing ? billingNotice(billing as OrgBilling, m.role === "owner") : null;
   const due = (taskCounts as { overdue: number; today: number } | null);

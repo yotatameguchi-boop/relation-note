@@ -97,6 +97,8 @@ export async function createCustomer(orgId: string, orgName: string, email: stri
 
 export async function createCheckoutSession(o: {
   orgId: string; customer: string; cycle: "monthly" | "yearly"; trialEnd: Date | null; successUrl: string; cancelUrl: string;
+  /** 決済画面の期限（Stripe の制約で30分〜24時間先） */
+  expiresAt: Date;
 }) {
   const c = cfg();
   // 無料期間の残りがあるときは、その終わりまで請求しない（Stripe の制約で48時間以上先のときだけ）
@@ -109,6 +111,7 @@ export async function createCheckoutSession(o: {
     success_url: o.successUrl,
     cancel_url: o.cancelUrl,
     locale: "ja",
+    expires_at: Math.floor(o.expiresAt.getTime() / 1000),
     metadata: { organization_id: o.orgId },
     subscription_data: {
       metadata: { organization_id: o.orgId },

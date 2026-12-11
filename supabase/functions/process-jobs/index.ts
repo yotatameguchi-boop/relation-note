@@ -11,6 +11,7 @@ import { escapeHtml, renderEmail } from "../_shared/email-render.ts";
 import { getForm, getSheetValues, getSpreadsheetTitle, listFormResponses, ReauthError, refreshAccessToken } from "../_shared/google.ts";
 import { googleFormColumns, googleFormResponsesToRows, sheetValuesToRows, suggestGoogleFormMapping } from "../_shared/connectors.ts";
 import { suggestMapping } from "../_shared/mapping.ts";
+import { removeFolderDeep } from "../_shared/storage-cleanup.ts";
 import {
   DEFAULT_SETTINGS, mapTileDetection, reviewReasons, suppressDuplicates, type RawDetection, type TileRect,
 } from "../_shared/counting.ts";
@@ -27,7 +28,7 @@ const VISIBILITY_SECONDS = 120;
 type Claimed = {
   msg_id: number;
   job_id: string;
-  kind: "process_submissions" | "photo_analysis" | "export_people" | "send_campaign" | "send_test_email" | "task_digest" | "sync_connector";
+  kind: "process_submissions" | "photo_analysis" | "export_people" | "send_campaign" | "send_test_email" | "task_digest" | "sync_connector" | "retention_notice" | "org_purge";
   organization_id: string;
   target_id: string | null;
   payload: Record<string, unknown>;
@@ -172,13 +173,17 @@ async function handleExport(db: SupabaseClient, job: Claimed) {
   const { data: tags } = await db.from("tags").select("id, name").eq("organization_id", org);
   const tagName = new Map((tags ?? []).map((t) => [t.id, t.name]));
   // 追加項目（使っている項目だけ、表示順に列を足す）
-  const { data: defs } = await db.from("custom_field_definitions").select("key, label, field_type")
+  // 要配慮の項目は、依頼した人に閲覧権限があったときだけ列に入れる（依頼時に DB が payload.include_sensitive を決める）
+  const includeSensitive = job.payload.include_sensitive === true;
+  const { data: allDefs } = await db.from("custom_field_definitions").select("key, label, field_type, sensitive")
     .eq("organization_id", org).eq("entity", "person").eq("archived", false).order("position");
+  const defs = (allDefs ?? []).filter((d) => includeSensitive || !d.sensitive);
+  const hasSensitiveCols = defs.some((d) => d.sensitive);
   const cfCell = (v: unknown, type: string) =>
     v == null ? "" : Array.isArray(v) ? v.join(" / ") : type === "checkbox" ? (v ? "はい" : "いいえ") : String(v);
 
   const lines = [["人物ID", "氏名", "ふりがな", "居住地域", "メール", "電話", "タグ", "参加回数", "最終参加日", "登録日",
-    ...(defs ?? []).map((d) => d.label)].map(csvCell).join(",")];
+    ...defs.map((d) => d.label)].map(csvCell).join(",")];
   const pageSize = 1000;
   let rows = 0;
   for (let from = 0; ; from += pageSize) {
@@ -190,6 +195,13 @@ async function handleExport(db: SupabaseClient, job: Claimed) {
     if (filters.region) q = q.ilike("region", `%${filters.region}%`);
     const { data, error } = await q;
     if (error) throw error;
+    const sens = new Map<string, Record<string, unknown>>();
+    if (hasSensitiveCols && data?.length) {
+      const { data: sv, error: se } = await db.from("person_sensitive_fields").select("person_id, vals")
+        .eq("organization_id", org).in("person_id", data.map((p) => p.id));
+      if (se) throw se;
+      for (const r of sv ?? []) sens.set(r.person_id, r.vals as Record<string, unknown>);
+    }
     for (const p of data ?? []) {
       const tagIds = (p.person_tags as { tag_id: string }[]).map((t) => t.tag_id);
       if (filters.tag_ids?.length && !filters.tag_ids.every((t) => tagIds.includes(t))) continue;
@@ -200,7 +212,7 @@ async function handleExport(db: SupabaseClient, job: Claimed) {
         contacts.filter((c) => c.kind === "phone").map((c) => c.value).join(" / "),
         tagIds.map((t) => tagName.get(t)).filter(Boolean).join(" / "),
         p.attendance_count, p.last_attended_at?.slice(0, 10), p.created_at.slice(0, 10),
-        ...(defs ?? []).map((d) => cfCell((p.custom_fields as Record<string, unknown> | null)?.[d.key], d.field_type)),
+        ...defs.map((d) => cfCell((d.sensitive ? sens.get(p.id) : (p.custom_fields as Record<string, unknown> | null))?.[d.key], d.field_type)),
       ].map(csvCell).join(","));
       rows++;
     }
@@ -210,7 +222,7 @@ async function handleExport(db: SupabaseClient, job: Claimed) {
   const body = new Blob(["﻿" + lines.join("\r\n")], { type: "text/csv" });
   const { error: upErr } = await db.storage.from("exports").upload(path, body, { contentType: "text/csv", upsert: true });
   if (upErr) throw upErr;
-  await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { path, rows } });
+  await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { path, rows, include_sensitive: hasSensitiveCols } });
 }
 
 const APP_URL = () => (Deno.env.get("APP_URL") ?? "http://localhost:3080").replace(/\/$/, "");
@@ -312,6 +324,50 @@ async function handleTaskDigest(db: SupabaseClient, job: Claimed) {
   await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { tasks: d.tasks.length } });
 }
 
+// 停止中の組織の削除予告（30日前・7日前）。画面のお知らせは常に出す。メールは送信設定があるときだけ送る
+async function handleRetentionNotice(db: SupabaseClient, job: Claimed) {
+  const n = await rpc<{ org_id: string; org_name: string; stage: "30d" | "7d"; due_at: string; still_due: boolean;
+    recipients: { email: string; name: string | null }[] } | null>(db, "worker_retention_notice", { job: job.job_id });
+  if (!n || !n.still_due) {
+    await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { skipped: "no_longer_due" } });
+    return;
+  }
+  // 送れなかった予告は「未送信」のまま残り、翌日に送り直す。未送信の間は組織を削除しない
+  const mailer = await createMailer();
+  if (!mailer.configured || !n.recipients.length) {
+    await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { emails: 0, skipped: mailer.configured ? "no_recipients" : "mail_not_configured" } });
+    return;
+  }
+  const due = new Date(n.due_at).toLocaleDateString("ja-JP", { timeZone: "Asia/Tokyo", year: "numeric", month: "long", day: "numeric" });
+  const url = `${APP_URL()}/orgs/${n.org_id}/billing`;
+  let sent = 0;
+  for (const r of n.recipients) {
+    const text = `${r.name ?? ""} さん\n\nRelationNote の組織「${n.org_name}」は、契約の終了またはお支払いの未確認により停止中です。\n` +
+      `このままの場合、${due} に組織のデータ（人物・イベント・写真・履歴など）をすべて削除します。削除したデータは元に戻せません。\n\n` +
+      `続けて使う場合は、それまでにお支払いを再開してください。必要なデータは、停止中でも一括出力で取り出せます。\n\n${url}\n`;
+    const html = `<div style="font-family:sans-serif;font-size:14px;line-height:1.7">${escapeHtml(text).replace(/\n/g, "<br>").replace(escapeHtml(url), `<a href="${url}">${escapeHtml(url)}</a>`)}</div>`;
+    await mailer.send({ to: r.email, subject: `【RelationNote】${due} に組織「${n.org_name}」のデータを削除します`, text, html, fromName: "RelationNote" });
+    sent++;
+  }
+  // 送信に成功した時点を記録する。削除までの猶予はここから数える
+  await rpc(db, "worker_mark_notice_sent", { job: job.job_id, p_due: n.due_at });
+  await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { emails: sent, stage: n.stage } });
+}
+
+// 停止から90日たった組織の削除。先に DB で「削除中」にしてから（以後は再開できない）ファイルを消す。
+// ファイルを消せなければ組織も消さない（削除中のまま再試行される）
+async function handleOrgPurge(db: SupabaseClient, job: Claimed) {
+  const started = await rpc<boolean>(db, "worker_org_purge_begin", { job: job.job_id });
+  if (!started) {
+    await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { skipped: "no_longer_due" } });
+    return;
+  }
+  let files = 0;
+  for (const bucket of ["photos", "exports"]) files += await removeFolderDeep(db.storage.from(bucket), job.organization_id);
+  const r = await rpc<string>(db, "worker_purge_org", { job: job.job_id, msg: job.msg_id, p_files: files });
+  console.log(`org_purge ${job.organization_id}: ${r} (files ${files})`);
+}
+
 const MAX_SHEET_ROWS = 5000;
 
 async function handleSyncConnector(db: SupabaseClient, job: Claimed) {
@@ -401,6 +457,8 @@ export async function runWorker(db: SupabaseClient) {
         else if (job.kind === "send_test_email") await handleTestEmail(db, job);
         else if (job.kind === "task_digest") await handleTaskDigest(db, job);
         else if (job.kind === "sync_connector") await handleSyncConnector(db, job);
+        else if (job.kind === "retention_notice") await handleRetentionNotice(db, job);
+        else if (job.kind === "org_purge") await handleOrgPurge(db, job);
         summary.processed++;
       } catch (e) {
         summary.failed++;
