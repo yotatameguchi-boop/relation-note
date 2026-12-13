@@ -460,11 +460,27 @@ language sql security definer set search_path = public, extensions as $$
   select public.close_checkout_session_row(id, p_outcome) from public.org_checkout_sessions where session_id = sid
 $$;
 
+-- Stripe の通知の反映（サーバーのみ）。契約の反映と、決済画面の保留の解除を1つのトランザクションで行う。
+-- 反映に失敗すれば保留も残る（その間は削除を始めない）。削除済みの組織あての通知は 'unknown_organization' を返す
+create or replace function public.apply_stripe_event(org uuid, customer text, subscription text, sub_status text,
+                                                     cycle text, period_end timestamptz, cancel_at_end boolean, checkout_session text)
+returns text language plpgsql security definer set search_path = public, extensions as $$
+declare r text;
+begin
+  if not exists (select 1 from public.organizations where id = org) then return 'unknown_organization'; end if;
+  r := public.apply_stripe_subscription(org, customer, subscription, sub_status, cycle, period_end, cancel_at_end);
+  if checkout_session is not null then
+    perform public.close_checkout_session(checkout_session, 'completed');
+  end if;
+  return r;
+end $$;
+
 do $$
 declare f text;
 begin
   foreach f in array array['begin_checkout(uuid, timestamptz)', 'attach_checkout_session(uuid, text)',
-                           'close_checkout_session_row(uuid, text)', 'close_checkout_session(text, text)'] loop
+                           'close_checkout_session_row(uuid, text)', 'close_checkout_session(text, text)',
+                           'apply_stripe_event(uuid, text, text, text, text, timestamptz, boolean, text)'] loop
     execute format('revoke execute on function public.%s from public, anon, authenticated', f);
     execute format('grant execute on function public.%s to service_role', f);
   end loop;

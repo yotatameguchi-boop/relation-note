@@ -372,6 +372,33 @@ describe("停止中の組織の自動削除", () => {
     must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }));
   });
 
+  it("決済完了の反映と保留の解除は一緒に行い、反映に失敗したら保留を残す。削除済みの組織あては記録だけ", async () => {
+    const o = await newOrg(owner, "反映失敗の団体");
+    suspend(o, 100);
+    const rid = must(await admin.rpc("begin_checkout", { org: o, session_expires: new Date(Date.now() + 3600e3).toISOString() })) as string;
+    must(await admin.rpc("attach_checkout_session", { rid, sid: "cs_test_apply" }));
+    const ev = (cycle: string) => ({ org: o, customer: "cus_x", subscription: "sub_x", sub_status: "active", cycle,
+      period_end: new Date(Date.now() + 30 * 86400e3).toISOString(), cancel_at_end: false, checkout_session: "cs_test_apply" });
+    expect((await owner.client.rpc("apply_stripe_event", ev("monthly"))).error).not.toBeNull();
+    // 反映に失敗（不正な支払い周期）→ 保留も解けない
+    expect((await admin.rpc("apply_stripe_event", ev("weekly"))).error).not.toBeNull();
+    const held = must(await admin.from("organizations").select("checkout_hold_until, status").eq("id", o).single());
+    expect(held.checkout_hold_until).not.toBeNull();
+    expect(held.status).toBe("suspended");
+    expect(must(await admin.from("org_checkout_sessions").select("closed_at").eq("id", rid).single()).closed_at).toBeNull();
+    // 成功すれば、再開と保留の解除が一緒に入る
+    expect(must(await admin.rpc("apply_stripe_event", ev("monthly")))).toBe("active");
+    const after = must(await admin.from("organizations").select("checkout_hold_until, status").eq("id", o).single());
+    expect(after).toEqual({ checkout_hold_until: null, status: "active" });
+    expect(must(await admin.from("org_checkout_sessions").select("outcome").eq("id", rid).single()).outcome).toBe("completed");
+    // 削除済みの組織あて：例外にせず知らせる（Webhook が組織なしで記録する）
+    must(await admin.from("organizations").delete().eq("id", o));
+    expect(must(await admin.rpc("apply_stripe_event", ev("monthly")))).toBe("unknown_organization");
+    const id = `evt_test_${randomUUID()}`;
+    expect(must(await admin.rpc("record_billing_event", { event_id: id, org: null, event_type: "invoice.paid", det: { deleted_organization_id: o } }))).toBe(true);
+    must(await admin.from("billing_events").delete().eq("id", id));
+  });
+
   it("期限を過ぎた組織を削除し、削除の記録を残す。利用者からは呼べない", async () => {
     suspend(org3, 100);
     must(await admin.rpc("process_suspended_orgs")); // 再開で予告が消えたので、予告からやり直し

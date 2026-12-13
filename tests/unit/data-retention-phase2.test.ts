@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { disclosureHtml } from "@/lib/disclosure";
 import { billingNotice, orgDeletionDue, type OrgBilling } from "@/lib/billing";
+import { stripePurgeClearance } from "../../supabase/functions/_shared/stripe-clearance";
 
 describe("本人へのデータ開示（印刷用HTML）", () => {
   const data = {
@@ -48,5 +49,44 @@ describe("停止中の組織の削除予定日", () => {
     expect(n.text).toContain("削除を始めています");
     expect(n.text).not.toContain("お申し込みいただくと");
     expect(n.link).toBe(false);
+  });
+});
+
+describe("停止組織の削除前の Stripe 確認", () => {
+  type Res = { data: { status?: string }[]; has_more?: boolean };
+  const fake = (subs: Res, invoices: Record<string, number> = {}) => {
+    const calls: string[] = [];
+    const get = async (path: string): Promise<Res> => {
+      calls.push(path);
+      if (path.startsWith("subscriptions")) return subs;
+      const st = new URLSearchParams(path.split("?")[1]).get("status")!;
+      return { data: Array.from({ length: invoices[st] ?? 0 }, () => ({ status: st })) };
+    };
+    return { get, calls };
+  };
+  const done = { data: [{ status: "canceled" }, { status: "incomplete_expired" }] };
+
+  it("Stripe の顧客がない組織は確認なしで削除できる", async () => {
+    expect(await stripePurgeClearance(null, null)).toEqual({ ok: true });
+  });
+  it("契約がすべて終了し、支払える請求書がなければ削除できる", async () => {
+    const f = fake(done);
+    expect(await stripePurgeClearance(f.get, "cus_1")).toEqual({ ok: true });
+    expect(f.calls.some((c) => c.includes("status=open")) && f.calls.some((c) => c.includes("status=uncollectible"))).toBe(true);
+  });
+  it("未払い・継続中の契約が残っていれば見送る", async () => {
+    for (const st of ["past_due", "unpaid", "active", "trialing", "incomplete", "paused"]) {
+      expect(await stripePurgeClearance(fake({ data: [{ status: "canceled" }, { status: st }] }).get, "cus_1")).toEqual({ ok: false, reason: `subscription_${st}` });
+    }
+  });
+  it("再請求・支払いがありうる請求書（open・draft・uncollectible）が残っていれば見送る", async () => {
+    for (const st of ["open", "draft", "uncollectible"]) {
+      expect(await stripePurgeClearance(fake(done, { [st]: 1 }).get, "cus_1")).toEqual({ ok: false, reason: `invoice_${st}` });
+    }
+  });
+  it("確認できない（設定なし・通信失敗・件数が多すぎる）ときは見送る", async () => {
+    expect(await stripePurgeClearance(null, "cus_1")).toEqual({ ok: false, reason: "stripe_not_configured" });
+    expect(await stripePurgeClearance(async () => { throw new Error("down"); }, "cus_1")).toEqual({ ok: false, reason: "stripe_unreachable" });
+    expect(await stripePurgeClearance(fake({ ...done, has_more: true }).get, "cus_1")).toEqual({ ok: false, reason: "subscriptions_unchecked" });
   });
 });
