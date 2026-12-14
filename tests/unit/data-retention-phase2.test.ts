@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { disclosureHtml } from "@/lib/disclosure";
 import { billingNotice, orgDeletionDue, type OrgBilling } from "@/lib/billing";
-import { stripePurgeClearance } from "../../supabase/functions/_shared/stripe-clearance";
+import { orgPurgeGate, stripePurgeClearance } from "../../supabase/functions/_shared/stripe-clearance";
 
 describe("本人へのデータ開示（印刷用HTML）", () => {
   const data = {
@@ -88,5 +88,15 @@ describe("停止組織の削除前の Stripe 確認", () => {
     expect(await stripePurgeClearance(null, "cus_1")).toEqual({ ok: false, reason: "stripe_not_configured" });
     expect(await stripePurgeClearance(async () => { throw new Error("down"); }, "cus_1")).toEqual({ ok: false, reason: "stripe_unreachable" });
     expect(await stripePurgeClearance(fake({ ...done, has_more: true }).get, "cus_1")).toEqual({ ok: false, reason: "subscriptions_unchecked" });
+  });
+  it("組織を読めない・見つからないときは、Stripe を確かめずに見送る", async () => {
+    let asked = false;
+    const get = async () => { asked = true; return done; };
+    expect(await orgPurgeGate({ data: null, error: { message: "permission denied" } }, get)).toEqual({ ok: false, reason: "organization_unreadable" });
+    expect(await orgPurgeGate({ data: null, error: null }, get)).toEqual({ ok: false, reason: "organization_not_found" });
+    expect(asked).toBe(false);
+    // 読めたときは Stripe の確認に進む。削除の途中（再試行）なら確認済みなので進める
+    expect(await orgPurgeGate({ data: { stripe_customer_id: "cus_1", purge_started_at: null }, error: null }, null)).toEqual({ ok: false, reason: "stripe_not_configured" });
+    expect(await orgPurgeGate({ data: { stripe_customer_id: "cus_1", purge_started_at: new Date().toISOString() }, error: null }, null)).toEqual({ ok: true });
   });
 });

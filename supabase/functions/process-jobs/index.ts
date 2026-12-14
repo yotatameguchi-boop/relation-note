@@ -12,7 +12,7 @@ import { getForm, getSheetValues, getSpreadsheetTitle, listFormResponses, Reauth
 import { googleFormColumns, googleFormResponsesToRows, sheetValuesToRows, suggestGoogleFormMapping } from "../_shared/connectors.ts";
 import { suggestMapping } from "../_shared/mapping.ts";
 import { removeFolderDeep } from "../_shared/storage-cleanup.ts";
-import { stripeGetter, stripePurgeClearance } from "../_shared/stripe-clearance.ts";
+import { orgPurgeGate, stripeGetter } from "../_shared/stripe-clearance.ts";
 import {
   DEFAULT_SETTINGS, mapTileDetection, reviewReasons, suppressDuplicates, type RawDetection, type TileRect,
 } from "../_shared/counting.ts";
@@ -361,14 +361,13 @@ async function handleOrgPurge(db: SupabaseClient, job: Claimed) {
   // 削除を始める前に、Stripe で請求・再請求が成立しないことを確かめる。確かめられなければ今回は見送る（翌日にまた確認）。
   // 新しい決済画面は保留（checkout_hold_until）がない限り発行されず、削除の開始とは DB で順番に処理されるので、
   // ここで確認したあとに新たな請求が生まれることはない
-  const { data: org } = await db.from("organizations").select("stripe_customer_id, purge_started_at").eq("id", job.organization_id).maybeSingle();
-  if (org && !org.purge_started_at) {
-    const clear = await stripePurgeClearance(stripeGetter(Deno.env.get("STRIPE_SECRET_KEY"), Deno.env.get("STRIPE_API_BASE") ?? undefined), org.stripe_customer_id);
-    if (!clear.ok) {
-      console.warn(`org_purge ${job.organization_id}: postponed (${clear.reason})`);
-      await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { skipped: "billing_unconfirmed", reason: clear.reason } });
-      return;
-    }
+  // 組織を読めなかったときも、確かめられなかったものとして見送る（写真・出力ファイルの削除に進まない）
+  const read = await db.from("organizations").select("stripe_customer_id, purge_started_at").eq("id", job.organization_id).maybeSingle();
+  const clear = await orgPurgeGate(read, stripeGetter(Deno.env.get("STRIPE_SECRET_KEY"), Deno.env.get("STRIPE_API_BASE") ?? undefined));
+  if (!clear.ok) {
+    console.warn(`org_purge ${job.organization_id}: postponed (${clear.reason})`);
+    await rpc(db, "worker_complete", { job: job.job_id, msg: job.msg_id, job_result: { skipped: "billing_unconfirmed", reason: clear.reason } });
+    return;
   }
   const started = await rpc<boolean>(db, "worker_org_purge_begin", { job: job.job_id });
   if (!started) {

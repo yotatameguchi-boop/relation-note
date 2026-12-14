@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 /**
  * Stripe からの通知。署名を確かめ、イベントIDで1回だけ処理する。
  * 組織は Stripe 側に保存した metadata.organization_id（無ければ顧客ID）で特定する。
- * 処理に失敗したら 500 を返し、Stripe の再送に任せる（記録したイベントは取り消す）。
+ * 処理に失敗したら 500 を返し、Stripe の再送に任せる（記録と反映は同じトランザクションなので、失敗時は何も残らない）。
  */
 type Event = { id: string; type: string; data: { object: Record<string, unknown> } };
 
@@ -57,36 +57,21 @@ export async function POST(req: Request) {
   const s = subscriptionSummary(sub);
   const det = { status: s.status, cycle: s.cycle, period_end: s.periodEnd, cancel_at_period_end: s.cancelAtPeriodEnd };
 
-  // 削除済みの組織あての通知（停止90日後の削除のあとに入金があった等）。組織なしで記録し、運営者が返金を判断する
-  const { data: exists } = await db.from("organizations").select("id").eq("id", orgId).maybeSingle();
-  if (!exists) {
-    const { error: e } = await db.rpc("record_billing_event", {
-      event_id: event.id, org: null, event_type: event.type,
-      det: { ...det, deleted_organization_id: orgId, customer: sub.customer, subscription: sub.id },
-    });
-    if (e) return NextResponse.json({ error: "internal_error" }, { status: 500 });
-    console.error("stripe webhook: event for deleted organization — check for refund", event.type, event.id);
-    return NextResponse.json({ status: "deleted_organization" });
-  }
-
-  const { data: fresh, error: recErr } = await db.rpc("record_billing_event", { event_id: event.id, org: orgId, event_type: event.type, det });
-  if (recErr) return NextResponse.json({ error: "internal_error" }, { status: 500 });
-  if (!fresh) return NextResponse.json({ status: "duplicate" });
-
-  // 契約の反映と、決済画面の保留の解除（完了の通知のとき）を1つのトランザクションで行う。失敗すれば保留も残る
+  // イベントの重複判定と記録・契約の反映・決済画面の保留の解除（完了の通知のとき）を、1つのトランザクションで行う。
+  // 途中で失敗すれば何も残らないので、500 を返して Stripe の再送でやり直す。
+  // 削除済みの組織あて（停止90日後の削除のあとに入金があった等）は、組織なしで記録し、運営者が返金を判断する
   const { data: applied, error } = await db.rpc("apply_stripe_event", {
-    org: orgId, customer: sub.customer, subscription: sub.id, sub_status: s.status,
+    event_id: event.id, event_type: event.type, det, org: orgId,
+    customer: sub.customer, subscription: sub.id, sub_status: s.status,
     cycle: s.cycle, period_end: s.periodEnd, cancel_at_end: s.cancelAtPeriodEnd,
     checkout_session: event.type === "checkout.session.completed" ? (obj.id as string) : null,
   });
   if (error) {
-    await db.from("billing_events").delete().eq("id", event.id);
     console.error("stripe webhook apply failed", event.type, error.code);
     return NextResponse.json({ error: "internal_error" }, { status: 500 });
   }
-  if (applied === "unknown_organization") {
-    // 確認のあとで組織が削除された（記録の組織IDは削除で空になっている）
-    await db.from("billing_events").update({ detail: { ...det, deleted_organization_id: orgId, customer: sub.customer, subscription: sub.id } }).eq("id", event.id);
+  if (applied === "duplicate") return NextResponse.json({ status: "duplicate" });
+  if (applied === "deleted_organization") {
     console.error("stripe webhook: event for deleted organization — check for refund", event.type, event.id);
     return NextResponse.json({ status: "deleted_organization" });
   }

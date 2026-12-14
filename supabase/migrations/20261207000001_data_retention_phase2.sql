@@ -302,7 +302,7 @@ begin
     'companies', (select coalesce(jsonb_agg(jsonb_build_object('企業', c.name, '役職', l.title, '部署', l.department)), '[]')
                   from public.person_company_links l join public.companies c on c.organization_id = org and c.id = l.company_id
                   where l.organization_id = org and l.person_id = person),
-    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', case when sens then s.raw else to_jsonb('（要配慮情報の閲覧の権限がないため、回答の原文は含めていません）'::text) end) order by s.received_at), '[]')
+    'form_submissions', (select coalesce(jsonb_agg(jsonb_build_object('フォーム', fc.name, '受付', s.received_at, '回答', to_jsonb('（回答の内容は書類に含めていません。必要な場合は、管理者が確認して個別にお渡しします）'::text)) order by s.received_at), '[]')
                          from public.form_submissions s join public.form_connections fc on fc.organization_id = org and fc.id = s.connection_id
                          where s.organization_id = org and s.person_id = person),
     'emails', (select coalesce(jsonb_agg(jsonb_build_object('配信', ec.name, '件名', ec.subject, '宛先', r2.email, '状態', r2.status, '送信', r2.sent_at, '開封', r2.opened_at) order by r2.sent_at), '[]')
@@ -462,12 +462,27 @@ $$;
 
 -- Stripe の通知の反映（サーバーのみ）。契約の反映と、決済画面の保留の解除を1つのトランザクションで行う。
 -- 反映に失敗すれば保留も残る（その間は削除を始めない）。削除済みの組織あての通知は 'unknown_organization' を返す
-create or replace function public.apply_stripe_event(org uuid, customer text, subscription text, sub_status text,
-                                                     cycle text, period_end timestamptz, cancel_at_end boolean, checkout_session text)
+-- Stripe の通知1件分を1つのトランザクションで処理する：イベントの重複判定と記録・契約の反映・決済画面の保留の解除。
+-- 途中で失敗すれば記録も残らないので、Stripe の再送でやり直せる。
+-- 戻り値：'duplicate'（処理済み）／'deleted_organization'（組織がない。組織なしで記録）／反映後の利用状態
+create or replace function public.apply_stripe_event(event_id text, event_type text, det jsonb, org uuid, customer text,
+                                                     subscription text, sub_status text, cycle text, period_end timestamptz,
+                                                     cancel_at_end boolean, checkout_session text)
 returns text language plpgsql security definer set search_path = public, extensions as $$
 declare r text;
 begin
-  if not exists (select 1 from public.organizations where id = org) then return 'unknown_organization'; end if;
+  -- 組織の行を押さえる（処理が終わるまで削除されない）
+  perform 1 from public.organizations where id = org for key share;
+  if not found then
+    insert into public.billing_events (id, organization_id, type, detail)
+      values (event_id, null, event_type, coalesce(det, '{}') || jsonb_build_object(
+        'deleted_organization_id', org, 'customer', customer, 'subscription', subscription))
+      on conflict (id) do nothing;
+    return case when found then 'deleted_organization' else 'duplicate' end;
+  end if;
+  insert into public.billing_events (id, organization_id, type, detail)
+    values (event_id, org, event_type, coalesce(det, '{}')) on conflict (id) do nothing;
+  if not found then return 'duplicate'; end if;
   r := public.apply_stripe_subscription(org, customer, subscription, sub_status, cycle, period_end, cancel_at_end);
   if checkout_session is not null then
     perform public.close_checkout_session(checkout_session, 'completed');
@@ -480,7 +495,7 @@ declare f text;
 begin
   foreach f in array array['begin_checkout(uuid, timestamptz)', 'attach_checkout_session(uuid, text)',
                            'close_checkout_session_row(uuid, text)', 'close_checkout_session(text, text)',
-                           'apply_stripe_event(uuid, text, text, text, text, timestamptz, boolean, text)'] loop
+                           'apply_stripe_event(text, text, jsonb, uuid, text, text, text, text, timestamptz, boolean, text)'] loop
     execute format('revoke execute on function public.%s from public, anon, authenticated', f);
     execute format('grant execute on function public.%s to service_role', f);
   end loop;

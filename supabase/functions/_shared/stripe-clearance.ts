@@ -38,3 +38,15 @@ export function stripeGetter(key: string | undefined, base = "https://api.stripe
     return await res.json();
   };
 }
+
+/** 削除ジョブの事前確認。組織を読めない・見つからないときも、Stripe を確かめられないときと同じく見送る */
+export type OrgPurgeRow = { stripe_customer_id: string | null; purge_started_at: string | null };
+export async function orgPurgeGate(
+  read: { data: OrgPurgeRow | null; error: unknown },
+  get: StripeGet | null,
+): Promise<Clearance> {
+  if (read.error) return { ok: false, reason: "organization_unreadable" };
+  if (!read.data) return { ok: false, reason: "organization_not_found" };
+  if (read.data.purge_started_at) return { ok: true }; // 削除の途中（再試行）。確認は始める前に済んでいる
+  return stripePurgeClearance(get, read.data.stripe_customer_id);
+}

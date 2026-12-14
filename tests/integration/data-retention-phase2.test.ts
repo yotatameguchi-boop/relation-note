@@ -133,7 +133,7 @@ describe("要配慮の項目", () => {
     expect(logs.map((l) => l.detail.include_sensitive).sort()).toEqual([false, true]);
   });
 
-  it("本人1人分の出力：権限がなければフォームの回答原文を載せない（あとで項目の対応づけを外しても同じ）", async () => {
+  it("本人1人分の出力：フォームの回答原文は、閲覧権限があっても載せない（フォーム名と受付日時だけ）", async () => {
     const conn = must(await owner.client.from("form_connections").insert({
       organization_id: org, name: "申込", kind: "csv", field_mapping: { 氏名: "full_name", アレルギー欄: "custom:allergy", 会員: "custom:member_no" },
     }).select("id").single()).id;
@@ -143,19 +143,18 @@ describe("要配慮の項目", () => {
     }).select("received_at").single());
     type Sub = { フォーム: string; 受付: string; 回答: unknown };
     const subsOf = (r: Record<string, unknown>) => (r.form_submissions as Sub[]).filter((x) => x.フォーム === "申込");
-    const full = must(await owner.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
-    expect(subsOf(full)[0].回答).toEqual({ 氏名: "要配慮 太郎", アレルギー欄: "落花生", 会員: "A-9", 感想: "楽しかった" });
-
     const check = async () => {
-      const limited = must(await adminNoSens.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
-      const [x] = subsOf(limited);
-      expect(new Date(x.受付).getTime()).toBe(new Date(sub.received_at).getTime());
-      expect(typeof x.回答).toBe("string"); // 原文の代わりに、省いた旨の説明
-      expect(JSON.stringify(limited)).not.toContain("落花生");
-      expect(JSON.stringify(limited)).not.toContain("楽しかった");
+      for (const who of [owner, adminNoSens]) { // 閲覧権限あり（オーナー）・なし（管理者）
+        const doc = must(await who.client.rpc("export_person_data", { org, person })) as Record<string, unknown>;
+        const [x] = subsOf(doc);
+        expect(new Date(x.受付).getTime()).toBe(new Date(sub.received_at).getTime());
+        expect(typeof x.回答).toBe("string"); // 原文の代わりに、個別に渡す旨の説明
+        expect(JSON.stringify(doc)).not.toContain("落花生");
+        expect(JSON.stringify(doc)).not.toContain("楽しかった");
+      }
     };
     await check();
-    // 使わなくなった質問の対応づけを外しても、権限のない人の書類に原文は載らない
+    // 使わなくなった質問の対応づけを外しても、原文は載らない
     must(await owner.client.from("form_connections").update({ field_mapping: { 氏名: "full_name" } }).eq("id", conn));
     await check();
   });
@@ -372,31 +371,40 @@ describe("停止中の組織の自動削除", () => {
     must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }));
   });
 
-  it("決済完了の反映と保留の解除は一緒に行い、反映に失敗したら保留を残す。削除済みの組織あては記録だけ", async () => {
+  it("通知の記録・契約の反映・保留の解除は1つのトランザクション。途中で失敗すれば何も残らず、再送で反映できる", async () => {
     const o = await newOrg(owner, "反映失敗の団体");
     suspend(o, 100);
     const rid = must(await admin.rpc("begin_checkout", { org: o, session_expires: new Date(Date.now() + 3600e3).toISOString() })) as string;
     must(await admin.rpc("attach_checkout_session", { rid, sid: "cs_test_apply" }));
-    const ev = (cycle: string) => ({ org: o, customer: "cus_x", subscription: "sub_x", sub_status: "active", cycle,
+    const eid = `evt_test_${randomUUID()}`;
+    const ev = (cycle: string, org = o, event_id = eid) => ({ event_id, event_type: "checkout.session.completed", det: { status: "active" },
+      org, customer: "cus_x", subscription: "sub_x", sub_status: "active", cycle,
       period_end: new Date(Date.now() + 30 * 86400e3).toISOString(), cancel_at_end: false, checkout_session: "cs_test_apply" });
+    const recorded = async (id: string) => must(await admin.from("billing_events").select("organization_id, detail").eq("id", id));
     expect((await owner.client.rpc("apply_stripe_event", ev("monthly"))).error).not.toBeNull();
-    // 反映に失敗（不正な支払い周期）→ 保留も解けない
+    // 反映の途中で失敗（不正な支払い周期）→ イベントの記録も残らず、保留も解けない
     expect((await admin.rpc("apply_stripe_event", ev("weekly"))).error).not.toBeNull();
+    expect(await recorded(eid)).toHaveLength(0);
     const held = must(await admin.from("organizations").select("checkout_hold_until, status").eq("id", o).single());
     expect(held.checkout_hold_until).not.toBeNull();
     expect(held.status).toBe("suspended");
     expect(must(await admin.from("org_checkout_sessions").select("closed_at").eq("id", rid).single()).closed_at).toBeNull();
-    // 成功すれば、再開と保留の解除が一緒に入る
+    // 同じイベントの再送は「処理済み」にならず、反映・保留の解除・記録が一緒に入る
     expect(must(await admin.rpc("apply_stripe_event", ev("monthly")))).toBe("active");
     const after = must(await admin.from("organizations").select("checkout_hold_until, status").eq("id", o).single());
     expect(after).toEqual({ checkout_hold_until: null, status: "active" });
     expect(must(await admin.from("org_checkout_sessions").select("outcome").eq("id", rid).single()).outcome).toBe("completed");
-    // 削除済みの組織あて：例外にせず知らせる（Webhook が組織なしで記録する）
+    expect(await recorded(eid)).toEqual([{ organization_id: o, detail: { status: "active" } }]);
+    // 反映済みのあとの再送は処理しない
+    expect(must(await admin.rpc("apply_stripe_event", ev("monthly")))).toBe("duplicate");
+    // 削除済みの組織あて：例外にせず、組織なしで記録する（再送は処理済み）
     must(await admin.from("organizations").delete().eq("id", o));
-    expect(must(await admin.rpc("apply_stripe_event", ev("monthly")))).toBe("unknown_organization");
-    const id = `evt_test_${randomUUID()}`;
-    expect(must(await admin.rpc("record_billing_event", { event_id: id, org: null, event_type: "invoice.paid", det: { deleted_organization_id: o } }))).toBe(true);
-    must(await admin.from("billing_events").delete().eq("id", id));
+    const eid2 = `evt_test_${randomUUID()}`;
+    expect(must(await admin.rpc("apply_stripe_event", ev("monthly", o, eid2)))).toBe("deleted_organization");
+    expect(must(await admin.rpc("apply_stripe_event", ev("monthly", o, eid2)))).toBe("duplicate");
+    expect(await recorded(eid2)).toEqual([{ organization_id: null,
+      detail: { status: "active", deleted_organization_id: o, customer: "cus_x", subscription: "sub_x" } }]);
+    must(await admin.from("billing_events").delete().in("id", [eid, eid2]));
   });
 
   it("期限を過ぎた組織を削除し、削除の記録を残す。利用者からは呼べない", async () => {
