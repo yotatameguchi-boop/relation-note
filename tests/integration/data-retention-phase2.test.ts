@@ -407,6 +407,35 @@ describe("停止中の組織の自動削除", () => {
     must(await admin.from("billing_events").delete().in("id", [eid, eid2]));
   });
 
+  it("削除中（組織の行はまだある）に届いた入金も、組織を削除したあとに返金の確認で探せる", async () => {
+    const o = await newOrg(owner, "削除中に入金の団体");
+    sql(`update public.organizations set trial_ends_at = now() - interval '200 days' where id = '${o}';`);
+    suspend(o, 100);
+    sql(`insert into public.org_retention_notices (organization_id, stage, due_at, created_at, notified_at) values
+      ('${o}', '30d', now() - interval '1 day', now() - interval '40 days', now() - interval '40 days'),
+      ('${o}', '7d', now() - interval '1 day', now() - interval '10 days', now() - interval '10 days');`);
+    must(await admin.rpc("process_suspended_orgs"));
+    const [job] = await jobsOf(o, "org_purge");
+    expect(must(await admin.rpc("worker_org_purge_begin", { job: job.id }))).toBe(true);
+
+    const eid = `evt_test_${randomUUID()}`;
+    const ev = { event_id: eid, event_type: "invoice.paid", det: { status: "active" }, org: o, customer: "cus_p", subscription: "sub_p",
+      sub_status: "active", cycle: "monthly", period_end: new Date(Date.now() + 30 * 86400e3).toISOString(), cancel_at_end: false, checkout_session: null };
+    expect(must(await admin.rpc("apply_stripe_event", ev))).toBe("deleted_organization");
+    expect(must(await admin.rpc("apply_stripe_event", ev))).toBe("duplicate");
+    // 組織の行は残っていて、契約は反映されず停止・削除中のまま
+    const row = must(await admin.from("organizations").select("status, purge_started_at, stripe_subscription_id").eq("id", o).single());
+    expect(row).toMatchObject({ status: "suspended", stripe_subscription_id: null });
+    expect(row.purge_started_at).not.toBeNull();
+
+    must(await admin.rpc("worker_purge_org", { job: job.id, msg: job.msg_id, p_files: 0 }));
+    expect(must(await admin.from("organizations").select("id").eq("id", o))).toHaveLength(0);
+    // 運営者の週次の確認と同じく、deleted_organization_id で探す
+    expect(must(await admin.from("billing_events").select("id, type, organization_id, detail").eq("detail->>deleted_organization_id", o))).toEqual([
+      { id: eid, type: "invoice.paid", organization_id: null, detail: { status: "active", deleted_organization_id: o, customer: "cus_p", subscription: "sub_p" } }]);
+    must(await admin.from("billing_events").delete().eq("id", eid));
+  });
+
   it("期限を過ぎた組織を削除し、削除の記録を残す。利用者からは呼べない", async () => {
     suspend(org3, 100);
     must(await admin.rpc("process_suspended_orgs")); // 再開で予告が消えたので、予告からやり直し

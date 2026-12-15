@@ -460,20 +460,22 @@ language sql security definer set search_path = public, extensions as $$
   select public.close_checkout_session_row(id, p_outcome) from public.org_checkout_sessions where session_id = sid
 $$;
 
--- Stripe の通知の反映（サーバーのみ）。契約の反映と、決済画面の保留の解除を1つのトランザクションで行う。
--- 反映に失敗すれば保留も残る（その間は削除を始めない）。削除済みの組織あての通知は 'unknown_organization' を返す
 -- Stripe の通知1件分を1つのトランザクションで処理する：イベントの重複判定と記録・契約の反映・決済画面の保留の解除。
 -- 途中で失敗すれば記録も残らないので、Stripe の再送でやり直せる。
--- 戻り値：'duplicate'（処理済み）／'deleted_organization'（組織がない。組織なしで記録）／反映後の利用状態
+-- 削除を始めた組織（purge_started_at）は、行が残っていても削除済みと同じ扱いにする。通常の記録にすると、組織の行が消えたときに
+-- 組織IDも空になり、返金の確認で見つからなくなるため。契約は反映しない（もう再開できない）
+-- 戻り値：'duplicate'（処理済み）／'deleted_organization'（組織がない・削除中。組織なしで記録）／反映後の契約の状態
 create or replace function public.apply_stripe_event(event_id text, event_type text, det jsonb, org uuid, customer text,
                                                      subscription text, sub_status text, cycle text, period_end timestamptz,
                                                      cancel_at_end boolean, checkout_session text)
 returns text language plpgsql security definer set search_path = public, extensions as $$
-declare r text;
+declare
+  r text;
+  purging timestamptz;
 begin
-  -- 組織の行を押さえる（処理が終わるまで削除されない）
-  perform 1 from public.organizations where id = org for key share;
-  if not found then
+  -- 組織の行を押さえる（処理が終わるまで、削除の開始も組織の削除も待たせる）
+  select purge_started_at into purging from public.organizations where id = org for no key update;
+  if not found or purging is not null then
     insert into public.billing_events (id, organization_id, type, detail)
       values (event_id, null, event_type, coalesce(det, '{}') || jsonb_build_object(
         'deleted_organization_id', org, 'customer', customer, 'subscription', subscription))

@@ -59,7 +59,7 @@ export async function POST(req: Request) {
 
   // イベントの重複判定と記録・契約の反映・決済画面の保留の解除（完了の通知のとき）を、1つのトランザクションで行う。
   // 途中で失敗すれば何も残らないので、500 を返して Stripe の再送でやり直す。
-  // 削除済みの組織あて（停止90日後の削除のあとに入金があった等）は、組織なしで記録し、運営者が返金を判断する
+  // 削除中・削除済みの組織あて（停止90日後の削除の開始後に入金があった等）は、組織なしで記録し、運営者が返金を判断する
   const { data: applied, error } = await db.rpc("apply_stripe_event", {
     event_id: event.id, event_type: event.type, det, org: orgId,
     customer: sub.customer, subscription: sub.id, sub_status: s.status,
@@ -72,7 +72,7 @@ export async function POST(req: Request) {
   }
   if (applied === "duplicate") return NextResponse.json({ status: "duplicate" });
   if (applied === "deleted_organization") {
-    console.error("stripe webhook: event for deleted organization — check for refund", event.type, event.id);
+    console.error("stripe webhook: event for deleted or deleting organization — check for refund", event.type, event.id);
     return NextResponse.json({ status: "deleted_organization" });
   }
   return NextResponse.json({ status: "ok" });
