@@ -205,6 +205,7 @@ declare
   n_sub int;
   n_mail int;
   n_audit int;
+  n_unc int;
 begin
   if not exists (select 1 from public.people where organization_id = org and id = person) then
     raise exception 'not_found' using errcode = 'P0002';
@@ -224,8 +225,9 @@ begin
   delete from public.form_submissions s
     where s.organization_id = org
       and (s.person_id = person or s.person_id = any(merged)
-           or (s.person_id is null and public.submission_has_email(s.connection_id, s.raw, emails)));
+           or (s.person_id is null and public.submission_has_email(s.raw, s.email_fields, emails)));
   get diagnostics n_sub = row_count;
+  n_unc := public.count_unconfirmed_submissions(org, emails);
   update public.form_submissions set candidate_person_ids = array_remove(candidate_person_ids, person)
     where organization_id = org and person = any(candidate_person_ids);
   update public.email_recipients
@@ -239,7 +241,7 @@ begin
       and (target_id = any(ids) or detail->>'merged_person_id' = any(ids))
       and (detail ? 'name' or detail ? 'merged_name');
   get diagnostics n_audit = row_count;
-  return jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit);
+  return jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit, 'unconfirmed_submissions', n_unc);
 end $$;
 revoke execute on function public.purge_person_internal(uuid, uuid) from public, anon, authenticated;
 
@@ -375,16 +377,18 @@ declare
   o record;
   pid uuid;
   n int;
+  unc int;
   total int := 0;
 begin
   for o in select id, people_retention_days from public.organizations where people_retention_days is not null and status <> 'cancelled' loop
     n := 0;
+    unc := 0;
     for pid in select * from public.inactive_people(o.id, o.people_retention_days, per_org) loop
-      perform public.purge_person_internal(o.id, pid);
+      unc := unc + (public.purge_person_internal(o.id, pid)->>'unconfirmed_submissions')::int;
       n := n + 1;
     end loop;
     if n > 0 then
-      perform public.audit(o.id, 'person.retention_purge', 'person', null, jsonb_build_object('count', n, 'days', o.people_retention_days));
+      perform public.audit(o.id, 'person.retention_purge', 'person', null, jsonb_build_object('count', n, 'days', o.people_retention_days, 'unconfirmed_submissions', unc));
       total := total + n;
     end if;
   end loop;

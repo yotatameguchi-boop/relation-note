@@ -203,6 +203,31 @@ describe("人物の保存期間", () => {
     const logs = must(await admin.from("audit_logs").select("detail").eq("organization_id", org2).eq("action", "person.retention_purge"));
     expect(logs[0].detail).toMatchObject({ count: 1, days: 730 });
   });
+
+  it("自動削除でも、未紐付けの回答は受付時のメール項目で判断する（項目の用途を入れ替えても別人の回答を消さない）", async () => {
+    const o = await newOrg(owner, "保存期間と入れ替えの団体");
+    const create = async (name: string, email: string) => must(await owner.client.rpc("create_person", { org: o, data: { full_name: name, emails: [email] } })) as string;
+    const a = await create("新姓 A", "auto-a@example.org");
+    const b = await create("新姓 B", "auto-b@example.org");
+    const conn = must(await owner.client.from("form_connections").insert({
+      organization_id: o, name: "申込", kind: "csv", field_mapping: { 氏名: "full_name", メール: "email", 予備: "attr:予備" },
+    }).select("id").single()).id as string;
+    const receive = async (raw: Record<string, string>) => {
+      const id = must(await admin.from("form_submissions").insert({ organization_id: o, connection_id: conn, dedupe_key: randomUUID(), source: "csv", raw }).select("id").single()).id as string;
+      expect(must(await admin.rpc("apply_submission", { sub_id: id }))).toBe("needs_review");
+      return id;
+    };
+    const subA = await receive({ 氏名: "旧姓 A", メール: "auto-a@example.org", 予備: "auto-b@example.org" });
+    const subB = await receive({ 氏名: "旧姓 B", メール: "auto-b@example.org", 予備: "auto-a@example.org" });
+    must(await owner.client.from("form_connections").update({ field_mapping: { 氏名: "full_name", メール: "attr:メール", 予備: "email" } }).eq("id", conn).select("id").single());
+    sql(`update public.people set created_at = now() - interval '800 days', updated_at = now() - interval '800 days', first_seen_at = now() - interval '800 days' where id = '${a}';`);
+    must(await owner.client.rpc("set_people_retention", { org: o, days: 730 }));
+    must(await admin.rpc("purge_inactive_people", {}));
+    expect(must(await admin.from("people").select("id").eq("organization_id", o)).map((p) => p.id)).toEqual([b]);
+    expect(must(await admin.from("form_submissions").select("id").in("id", [subA, subB])).map((x) => x.id)).toEqual([subB]);
+    const logs = must(await admin.from("audit_logs").select("detail").eq("organization_id", o).eq("action", "person.retention_purge"));
+    expect(logs[0].detail).toMatchObject({ count: 1, unconfirmed_submissions: 1 });
+  });
 });
 
 describe("停止中の組織の自動削除", () => {
