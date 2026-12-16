@@ -91,6 +91,41 @@ describe("人物の完全な削除（purge_person）", () => {
     expect((await owner.client.rpc("purge_person", { org: otherOrg, person: theirs })).error).not.toBeNull();
     expect(must(await admin.from("people").select("id").eq("id", theirs))).toHaveLength(1);
   });
+
+  it("メール項目の対応づけをあとで変えても、過去の未紐付けの回答から本人の分だけを消す", async () => {
+    const person = async (name: string, email: string) => must(await owner.client.rpc("create_person", { org, data: { full_name: name, emails: [email] } })) as string;
+    const form = async (field_mapping: Record<string, string>) =>
+      must(await owner.client.from("form_connections").insert({ organization_id: org, name: "変更あり", kind: "csv", field_mapping }).select("id").single()).id as string;
+    const remap = async (id: string, field_mapping: Record<string, string>) =>
+      must(await owner.client.from("form_connections").update({ field_mapping }).eq("id", id).select("id").single());
+    const left = async (ids: string[]) => must(await admin.from("form_submissions").select("id").in("id", ids)).map((x) => x.id as string);
+
+    // 質問名を「メール」→「メールアドレス」に変えた：古い回答も新しい回答も本人の分は消え、他人の分は残る
+    const aki = await person("変更 アキ", "aki@example.org");
+    const renamed = await form({ 氏名: "full_name", メール: "email" });
+    const before = await submission(org, renamed, { 氏名: "変更 アキ", メール: " Aki@example.org " }, null, "needs_review");
+    const beforeOther = await submission(org, renamed, { 氏名: "別人", メール: "aki2@example.org", 備考: "aki@example.org" }, null, "needs_review");
+    await remap(renamed, { 氏名: "full_name", メールアドレス: "email" });
+    const after = await submission(org, renamed, { 氏名: "変更 アキ", メールアドレス: "aki@example.org" }, null, "needs_review");
+    // 関係のない変更をはさんでも、以前の項目名は忘れない
+    must(await owner.client.from("form_connections").update({ name: "名前だけ変更" }).eq("id", renamed).select("id").single());
+    must(await owner.client.rpc("purge_person", { org, person: aki }));
+    expect(await left([before, beforeOther, after])).toEqual([beforeOther]);
+
+    // 対応づけの誤りを直した（紹介者のメール → 本人のメール）：紹介者を消しても、紹介された別人の回答は残る
+    const ref = await person("紹介 者", "ref@example.org");
+    const self = await person("本人 ミオ", "mio@example.org");
+    const fixed = await form({ 紹介者のメール: "email" });
+    const introduced = await submission(org, fixed, { 紹介者のメール: "ref@example.org", 本人のメール: "mio@example.org" }, null, "needs_review");
+    await remap(fixed, { 紹介者のメール: "ignore", 本人のメール: "email" });
+    must(await owner.client.rpc("purge_person", { org, person: ref }));
+    expect(await left([introduced])).toEqual([introduced]);
+    must(await owner.client.rpc("purge_person", { org, person: self }));
+    expect(await left([introduced])).toEqual([]);
+
+    // 記録は利用者が書き換えられない
+    expect((await owner.client.from("form_connections").update({ past_email_fields: [] }).eq("id", fixed)).error).not.toBeNull();
+  });
 });
 
 describe("運営者のアクセス記録", () => {
