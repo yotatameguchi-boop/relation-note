@@ -45,7 +45,9 @@ export default async function Jobs({ params, searchParams }: { params: Promise<{
                 <td className="small">
                   {j.last_error && <span style={{ color: "var(--danger)" }}>{j.last_error}</span>}
                   {j.kind === "export_people" && j.status === "succeeded" && hasPerm(m, "bulk_export") && (
-                    <a href={`/api/orgs/${orgId}/exports/${j.id}`}>CSVをダウンロード（{(j.result as { rows: number }).rows}件）</a>
+                    (j.result as { removed_at?: string }).removed_at
+                      ? <span className="muted">期限切れ（出力ファイルは24時間で自動削除します。必要なら出力し直してください）</span>
+                      : <a href={`/api/orgs/${orgId}/exports/${j.id}`}>CSVをダウンロード（{(j.result as { rows: number }).rows}件・24時間有効）</a>
                   )}
                   {j.kind === "photo_analysis" && j.result && `推定 ${(j.result as { estimated_count: number }).estimated_count}人`}
                   {j.kind === "process_submissions" && j.result && `処理 ${(j.result as { processed: number }).processed}件`}

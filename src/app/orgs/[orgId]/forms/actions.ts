@@ -66,6 +66,17 @@ export async function updateConnection(fd: FormData) {
   redirect(`${url}?ok=${encodeURIComponent(held ? `保存しました。保留中の回答 ${held}件を処理に回しました。` : "保存しました。")}`);
 }
 
+/** 過去の対応づけの誤りを訂正する：未紐付けの過去の回答のメール項目を、今の対応づけに合わせる */
+export async function correctPastEmailFields(fd: FormData) {
+  const url = `/orgs/${String(fd.get("orgId"))}/forms/${String(fd.get("connId"))}`;
+  if (fd.get("confirm") !== "on") redirect(`${url}?error=${encodeURIComponent("確認のチェックを入れてください。")}`);
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("correct_past_email_fields", { conn: String(fd.get("connId")) });
+  if (error) redirect(`${url}?error=${encodeURIComponent(toMessage(error, "訂正できませんでした（管理者のみ実行できます）。"))}`);
+  revalidatePath(url);
+  redirect(`${url}?ok=${encodeURIComponent(`過去の回答 ${Number(data ?? 0)}件のメール項目を訂正しました。`)}`);
+}
+
 export async function rotateSecret(fd: FormData) {
   const orgId = String(fd.get("orgId"));
   const connId = String(fd.get("connId"));

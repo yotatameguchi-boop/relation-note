@@ -105,7 +105,8 @@ describe("課金・契約", () => {
     must(await admin.rpc("worker_heartbeat", { p_processed: 1, p_failed: 0, p_ms: 12 }));
     const h = must(await admin.rpc("ops_health")) as Record<string, unknown>;
     expect(Number(h.worker_minutes_since_run)).toBeLessThanOrEqual(1);
-    expect(Object.keys(h).sort()).toEqual(["checked_at", "connectors_in_error", "cron_failures_1h", "db_size_mb", "emails_failed_24h", "jobs_dead_24h",
+    expect(Object.keys(h).sort()).toEqual(["backup_encrypted", "backup_hours_since", "backup_last_at", "checked_at", "connectors_in_error",
+      "cron_failures_1h", "db_size_mb", "emails_failed_24h", "exports_pending_removal", "jobs_dead_24h",
       "jobs_running_stuck", "orgs", "queue_length", "queue_oldest_minutes", "worker_last_run", "worker_minutes_since_run"]);
   });
 
