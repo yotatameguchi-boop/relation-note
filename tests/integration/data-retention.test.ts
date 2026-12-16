@@ -92,39 +92,91 @@ describe("人物の完全な削除（purge_person）", () => {
     expect(must(await admin.from("people").select("id").eq("id", theirs))).toHaveLength(1);
   });
 
-  it("メール項目の対応づけをあとで変えても、過去の未紐付けの回答から本人の分だけを消す", async () => {
+  describe("対応づけをあとで変えたときの未紐付けの回答", () => {
     const person = async (name: string, email: string) => must(await owner.client.rpc("create_person", { org, data: { full_name: name, emails: [email] } })) as string;
     const form = async (field_mapping: Record<string, string>) =>
       must(await owner.client.from("form_connections").insert({ organization_id: org, name: "変更あり", kind: "csv", field_mapping }).select("id").single()).id as string;
     const remap = async (id: string, field_mapping: Record<string, string>) =>
       must(await owner.client.from("form_connections").update({ field_mapping }).eq("id", id).select("id").single());
-    const left = async (ids: string[]) => must(await admin.from("form_submissions").select("id").in("id", ids)).map((x) => x.id as string);
+    const left = async (ids: string[]) => must(await admin.from("form_submissions").select("id").in("id", ids)).map((x) => x.id as string).sort();
+    const purge = async (id: string) => must(await owner.client.rpc("purge_person", { org, person: id })) as Record<string, number>;
+    // 受付（pending）から名寄せまでを通す
+    const receive = async (c: string, raw: Record<string, string>) => {
+      const id = await submission(org, c, raw, null, "pending");
+      return { id, status: must(await admin.rpc("apply_submission", { sub_id: id })) as string };
+    };
 
-    // 質問名を「メール」→「メールアドレス」に変えた：古い回答も新しい回答も本人の分は消え、他人の分は残る
-    const aki = await person("変更 アキ", "aki@example.org");
-    const renamed = await form({ 氏名: "full_name", メール: "email" });
-    const before = await submission(org, renamed, { 氏名: "変更 アキ", メール: " Aki@example.org " }, null, "needs_review");
-    const beforeOther = await submission(org, renamed, { 氏名: "別人", メール: "aki2@example.org", 備考: "aki@example.org" }, null, "needs_review");
-    await remap(renamed, { 氏名: "full_name", メールアドレス: "email" });
-    const after = await submission(org, renamed, { 氏名: "変更 アキ", メールアドレス: "aki@example.org" }, null, "needs_review");
-    // 関係のない変更をはさんでも、以前の項目名は忘れない
-    must(await owner.client.from("form_connections").update({ name: "名前だけ変更" }).eq("id", renamed).select("id").single());
-    must(await owner.client.rpc("purge_person", { org, person: aki }));
-    expect(await left([before, beforeOther, after])).toEqual([beforeOther]);
+    it("メールと予備の用途を入れ替えても、受付時の意味で本人の回答だけを消す", async () => {
+      const a = await person("入替 新姓A", "swap-a@example.org");
+      await person("入替 新姓B", "swap-b@example.org");
+      const f = await form({ 氏名: "full_name", メール: "email", 予備: "attr:予備" });
+      const subA = await receive(f, { 氏名: "入替 旧姓A", メール: "swap-a@example.org", 予備: "swap-b@example.org" });
+      const subB = await receive(f, { 氏名: "入替 旧姓B", メール: "swap-b@example.org", 予備: "swap-a@example.org" });
+      expect([subA.status, subB.status]).toEqual(["needs_review", "needs_review"]);
+      const linked = await submission(org, f, { 氏名: "入替 新姓A", メール: "swap-a@example.org" }, a);
+      await remap(f, { 氏名: "full_name", メール: "attr:メール", 予備: "email" });
+      // 入れ替え後に受け付けた回答は、新しい意味で判断する
+      const newA = await receive(f, { 氏名: "入替 旧姓A", メール: "x@example.org", 予備: "swap-a@example.org" });
+      const r = await purge(a);
+      expect(await left([subA.id, subB.id, linked, newA.id])).toEqual([subB.id]);
+      expect(r.unconfirmed_submissions).toBe(1); // B の回答の「予備」に A のアドレスがある。消さずに知らせる
+    });
 
-    // 対応づけの誤りを直した（紹介者のメール → 本人のメール）：紹介者を消しても、紹介された別人の回答は残る
-    const ref = await person("紹介 者", "ref@example.org");
-    const self = await person("本人 ミオ", "mio@example.org");
-    const fixed = await form({ 紹介者のメール: "email" });
-    const introduced = await submission(org, fixed, { 紹介者のメール: "ref@example.org", 本人のメール: "mio@example.org" }, null, "needs_review");
-    await remap(fixed, { 紹介者のメール: "ignore", 本人のメール: "email" });
-    must(await owner.client.rpc("purge_person", { org, person: ref }));
-    expect(await left([introduced])).toEqual([introduced]);
-    must(await owner.client.rpc("purge_person", { org, person: self }));
-    expect(await left([introduced])).toEqual([]);
+    it("質問名を変えても、古い回答も新しい回答も本人の分を消す", async () => {
+      const aki = await person("変更 アキ", "aki@example.org");
+      const f = await form({ 氏名: "full_name", メール: "email" });
+      const before = await submission(org, f, { 氏名: "変更 アキ", メール: " Aki@example.org " }, null, "needs_review");
+      const other = await submission(org, f, { 氏名: "別人", メール: "aki2@example.org", 備考: "aki@example.org" }, null, "needs_review");
+      await remap(f, { 氏名: "full_name", メールアドレス: "email" });
+      const after = await submission(org, f, { 氏名: "変更 アキ", メールアドレス: "aki@example.org" }, null, "needs_review");
+      // 訂正を実行しても、今の対応づけに名前がない項目の記録は消えない
+      expect(must(await owner.client.rpc("correct_past_email_fields", { conn: f }))).toBe(0);
+      await purge(aki);
+      expect(await left([before, other, after])).toEqual([other]);
+    });
 
-    // 記録は利用者が書き換えられない
-    expect((await owner.client.from("form_connections").update({ past_email_fields: [] }).eq("id", fixed)).error).not.toBeNull();
+    it("過去の誤設定は、管理者が訂正を実行したときだけ過去の回答に反映する", async () => {
+      const ref = await person("紹介 者", "ref@example.org");
+      const self = await person("本人 ミオ", "mio@example.org");
+      const f = await form({ 氏名: "full_name", 紹介者のメール: "email" });
+      const introduced = await submission(org, f, { 紹介者のメール: "ref@example.org", 本人のメール: "mio@example.org" }, null, "needs_review");
+      await remap(f, { 氏名: "full_name", 紹介者のメール: "ignore", 本人のメール: "email" });
+      const fields = async () => must(await admin.from("form_submissions").select("email_fields").eq("id", introduced).single()).email_fields;
+      expect((await editor.client.rpc("correct_past_email_fields", { conn: f })).error).not.toBeNull();
+      expect((await otherOwner.client.rpc("correct_past_email_fields", { conn: f })).error).not.toBeNull();
+      expect(must(await owner.client.rpc("correct_past_email_fields", { conn: f, dry_run: true }))).toBe(1);
+      expect(await fields()).toEqual(["紹介者のメール"]); // 件数を見ただけでは変わらない
+      expect(must(await owner.client.rpc("correct_past_email_fields", { conn: f }))).toBe(1);
+      expect(await fields()).toEqual(["本人のメール"]);
+      await purge(ref);
+      expect(await left([introduced])).toEqual([introduced]);
+      await purge(self);
+      expect(await left([introduced])).toEqual([]);
+    });
+
+    it("受付時の対応づけが分からない回答は自動で消さず、件数を知らせる", async () => {
+      const old = await person("記録 なし", "norecord@example.org");
+      const f = await form({ 氏名: "full_name", メール: "email" });
+      const legacy = await submission(org, f, { 氏名: "記録 なし", メール: "norecord@example.org" }, null, "needs_review");
+      must(await admin.from("form_submissions").update({ email_fields: null }).eq("id", legacy));
+      expect(must(await owner.client.rpc("correct_past_email_fields", { conn: f, dry_run: true }))).toBe(1);
+      expect((await purge(old)).unconfirmed_submissions).toBe(1);
+      expect(await left([legacy])).toEqual([legacy]);
+    });
+
+    it("対応づけが未設定のまま保留した回答は、処理に使った対応づけを記録する。再処理したら取り直す", async () => {
+      const f = await form({});
+      const held = await submission(org, f, { 氏名: "", メール: "held@example.org", 予備: "held2@example.org" }, null, "pending");
+      const fields = async () => must(await admin.from("form_submissions").select("email_fields, status").eq("id", held).single());
+      expect(await fields()).toEqual({ email_fields: null, status: "pending" });
+      await remap(f, { 氏名: "full_name", メール: "email" });
+      must(await admin.rpc("apply_submission", { sub_id: held })); // 氏名が空なのでエラーになる
+      expect(await fields()).toEqual({ email_fields: ["メール"], status: "error" });
+      await remap(f, { 氏名: "full_name", 予備: "email" });
+      expect((await fields()).email_fields).toEqual(["メール"]);
+      must(await owner.client.rpc("resolve_submission", { sub_id: held, action: "retry" }));
+      expect(await fields()).toEqual({ email_fields: ["予備"], status: "error" });
+    });
   });
 });
 

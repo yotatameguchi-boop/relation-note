@@ -56,40 +56,93 @@ grant execute on function public.log_operator_access(uuid, text, text, text, tex
 --   ・操作履歴（audit_logs）：この人物に関する記録から氏名を消す（操作の事実は残す）
 -- 統合前の記録・連絡先・メモ・参加履歴・共有の版は、人物の削除と一緒に消える（外部キーの cascade）。
 -- 配信停止リスト（email_optouts）のアドレスは、再登録されたときに誤って送らないために残す。
--- フォームで「メール」に対応づけたことのある項目名。質問名の変更や、列の違う CSV の取り込みで今の対応づけから項目が外れても、
--- それまでに受け取った回答のどれがメールだったかを残す（回答原文は受付時の質問名のまま保存されるため）
-alter table public.form_connections add column past_email_fields text[] not null default '{}';
+-- 回答ごとに「受付時にメールとして扱っていた項目名」を残す。対応づけは後から変えられるので、未紐付けの回答が誰のものかは
+-- 今の対応づけではなくこの記録で判断する（項目の用途を入れ替えたあとに、別人の回答を消さないため）。
+--   null：受付時の対応づけが分からない（この記録を始める前の回答、対応づけが未設定のまま保留中の回答）。自動では削除しない
+--   {}  ：対応づけはあったが、メールの項目はなかった
+alter table public.form_submissions add column email_fields text[];
 
-create or replace function public.trg_remember_email_fields() returns trigger
+-- 回答原文のうち、その対応づけで「メール」になる項目名
+create or replace function public.raw_email_fields(raw jsonb, mapping jsonb) returns text[]
+language sql immutable set search_path = public, extensions as $$
+  select coalesce(array_agg(k order by k), '{}')
+  from jsonb_object_keys(case when jsonb_typeof(raw) = 'object' then raw else '{}'::jsonb end) k
+  where mapping ->> k = 'email'
+$$;
+
+create or replace function public.trg_submission_email_fields() returns trigger
 language plpgsql security definer set search_path = public, extensions as $$
+declare m jsonb;
 begin
-  select coalesce(array_agg(distinct k), '{}') into new.past_email_fields from (
-    select unnest(case when tg_op = 'UPDATE' then old.past_email_fields else '{}'::text[] end) k
-    union
-    select m.key from jsonb_each_text(coalesce(new.field_mapping, '{}')) m where m.value = 'email'
-  ) x;
+  if tg_op = 'UPDATE' then
+    if old.status <> 'pending' and new.status = 'pending' then
+      -- 「項目対応を直した後に再処理する」：今の対応づけで処理し直すので、記録も取り直す
+      new.email_fields := null;
+    end if;
+    -- 保留中だった回答は、処理に使った対応づけを記録する。記録済み・処理済みのものは変えない
+    if not (old.status = 'pending' and new.status <> 'pending' and new.email_fields is null) then return new; end if;
+  end if;
+  select field_mapping into m from public.form_connections where id = new.connection_id;
+  new.email_fields := case
+    when exists (select 1 from jsonb_each_text(coalesce(m, '{}')) x where x.value in ('email', 'full_name'))
+      then public.raw_email_fields(new.raw, m) end;
   return new;
 end $$;
-create trigger form_connections_email_fields before insert or update on public.form_connections
-  for each row execute function public.trg_remember_email_fields();
--- 既存のフォームは、今の対応づけを最初の記録にする（これより前に外した項目は分からない）
-update public.form_connections set past_email_fields = '{}';
+create trigger form_submissions_email_fields before insert or update of status on public.form_submissions
+  for each row execute function public.trg_submission_email_fields();
 
--- 未紐付けの回答が、指定したメールアドレスのどれかの本人のものか。
--- 小文字・前後の空白なしで完全一致させる。対象の項目は、
---   ・今「メール」に対応づけている項目
---   ・以前「メール」に対応づけていて、今の対応づけに項目名がないもの（質問名の変更など）
--- 今の対応づけで別の項目や「取り込まない」に直したものは、本人のメールではないと判断されたものとして対象にしない。
--- 自由記述などに書かれたアドレスや部分一致（ann@ と joann@）でも本人とみなさない。
-create or replace function public.submission_has_email(conn uuid, raw jsonb, emails text[]) returns boolean
-language sql stable security definer set search_path = public, extensions as $$
-  select cardinality(emails) > 0 and exists (
-    select 1 from public.form_connections c, jsonb_each_text(case when jsonb_typeof(raw) = 'object' then raw else '{}'::jsonb end) f
-    where c.id = conn and lower(btrim(f.value)) = any(emails)
-      and (c.field_mapping ->> f.key = 'email'
-           or (not c.field_mapping ? f.key and f.key = any(c.past_email_fields))))
+-- 過去の対応づけが誤りだったときの訂正（管理者が画面で明示したときだけ）。未紐付けの過去の回答を、今の対応づけで扱うようにする。
+-- 今の対応づけに項目名がないもの（質問名の変更など）は、受付時の記録を残す。dry_run なら変わる件数だけを返す
+create or replace function public.correct_past_email_fields(conn uuid, dry_run boolean default false) returns integer
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  c public.form_connections;
+  ids uuid[];
+begin
+  select * into c from public.form_connections where id = conn;
+  if c.id is null then raise exception 'not_found' using errcode = 'P0002'; end if;
+  perform public.require_role(c.organization_id, 'admin');
+  with t as (
+    select s.id, s.email_fields, (
+      select coalesce(array_agg(k order by k), '{}') from (
+        select unnest(public.raw_email_fields(s.raw, c.field_mapping)) k
+        union
+        select f from unnest(s.email_fields) f where not c.field_mapping ? f) x) as fixed
+    from public.form_submissions s
+    where s.connection_id = conn and s.person_id is null and s.status <> 'pending'
+  ), changed as (
+    select id, fixed from t where coalesce(email_fields, '{}') <> fixed
+  ), upd as (
+    update public.form_submissions s set email_fields = changed.fixed from changed where s.id = changed.id and not dry_run returning s.id
+  )
+  select coalesce(array_agg(id), '{}') into ids from changed;
+  if not dry_run then
+    perform public.audit(c.organization_id, 'form.correct_email_fields', 'form_connection', conn::text, jsonb_build_object('submissions', cardinality(ids)));
+  end if;
+  return cardinality(ids);
+end $$;
+revoke execute on function public.correct_past_email_fields(uuid, boolean) from public, anon;
+grant execute on function public.correct_past_email_fields(uuid, boolean) to authenticated;
+
+-- 未紐付けの回答が、指定したメールアドレスのどれかの本人のものか。受付時にメールとして扱っていた項目（fields）だけを、
+-- 小文字・前後の空白なしで完全一致させる。自由記述などに書かれたアドレスや部分一致（ann@ と joann@）では本人とみなさない。
+-- fields に null（受付時の対応づけが分からない）を渡すと false
+create or replace function public.submission_has_email(raw jsonb, fields text[], emails text[]) returns boolean
+language sql immutable set search_path = public, extensions as $$
+  select fields is not null and exists (select 1 from unnest(fields) f where lower(btrim(raw ->> f)) = any(emails))
 $$;
-revoke execute on function public.submission_has_email(uuid, jsonb, text[]) from public, anon, authenticated;
+
+-- 完全な削除のあとに残る未紐付けの回答のうち、どれかの項目が本人のアドレスと一致するものの件数。
+-- 本人のものと判断できないため自動では消さず、件数だけを知らせる
+create or replace function public.count_unconfirmed_submissions(org uuid, emails text[]) returns integer
+language sql stable security definer set search_path = public, extensions as $$
+  select count(*)::int from public.form_submissions s
+  where cardinality(emails) > 0 and s.organization_id = org and s.person_id is null and exists (
+    select 1 from jsonb_each_text(case when jsonb_typeof(s.raw) = 'object' then s.raw else '{}'::jsonb end) f
+    where lower(btrim(f.value)) = any(emails))
+$$;
+revoke execute on function public.raw_email_fields(jsonb, jsonb), public.submission_has_email(jsonb, text[], text[]),
+  public.count_unconfirmed_submissions(uuid, text[]), public.trg_submission_email_fields() from public, anon, authenticated;
 
 create or replace function public.purge_person(org uuid, person uuid) returns jsonb
 language plpgsql security definer set search_path = public, extensions as $$
@@ -100,6 +153,7 @@ declare
   n_sub int;
   n_mail int;
   n_audit int;
+  n_unc int;
 begin
   perform public.require_role(org, 'admin');
   if not exists (select 1 from public.people where organization_id = org and id = person) then
@@ -123,8 +177,9 @@ begin
   delete from public.form_submissions s
     where s.organization_id = org
       and (s.person_id = person or s.person_id = any(merged)
-           or (s.person_id is null and public.submission_has_email(s.connection_id, s.raw, emails)));
+           or (s.person_id is null and public.submission_has_email(s.raw, s.email_fields, emails)));
   get diagnostics n_sub = row_count;
+  n_unc := public.count_unconfirmed_submissions(org, emails);
 
   update public.form_submissions set candidate_person_ids = array_remove(candidate_person_ids, person)
     where organization_id = org and person = any(candidate_person_ids);
@@ -145,8 +200,8 @@ begin
   get diagnostics n_audit = row_count;
 
   perform public.audit(org, 'person.purge', 'person', person::text,
-    jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit));
-  return jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit);
+    jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit, 'unconfirmed_submissions', n_unc));
+  return jsonb_build_object('submissions', n_sub, 'email_records', n_mail, 'merged_people', cardinality(merged), 'audit_scrubbed', n_audit, 'unconfirmed_submissions', n_unc);
 end $$;
 revoke execute on function public.purge_person(uuid, uuid) from public, anon;
 grant execute on function public.purge_person(uuid, uuid) to authenticated;

@@ -13,7 +13,7 @@ import { PublicFormBuilder } from "@/components/PublicFormBuilder";
 import { StatusBadge } from "@/components/ui";
 import { fmtDateTime } from "@/lib/format";
 import type { Question } from "@/lib/publicForm";
-import { deleteConnection, rotateSecret, updateConnection } from "../actions";
+import { correctPastEmailFields, deleteConnection, rotateSecret, updateConnection } from "../actions";
 
 export default async function ConnectionPage({ params, searchParams }: {
   params: Promise<{ orgId: string; connId: string }>; searchParams: Promise<{ error?: string; ok?: string; secret?: string }>;
@@ -44,6 +44,8 @@ export default async function ConnectionPage({ params, searchParams }: {
   const discovered = ((c.provider_config?.columns ?? []) as string[]).filter((k) => !(k in mapping));
   const busy = (connStatus as { job?: { status: string } | null } | null)?.job && ["queued", "running"].includes((connStatus as { job: { status: string } }).job.status);
   const admin = can(m, "admin");
+  // 受付時と今とで、メールとして扱う項目が違う未紐付けの回答
+  const { data: emailDiff } = admin ? await supabase.rpc("correct_past_email_fields", { conn: connId, dry_run: true }) : { data: 0 };
   const hidden = (<><input type="hidden" name="orgId" value={orgId} /><input type="hidden" name="connId" value={connId} /></>);
   const targetOptions = (
     <>
@@ -193,6 +195,23 @@ Content-Type: application/json
           <button style={{ marginTop: 10 }}>保存</button>
         </fieldset>
       </form>
+
+      {admin && Number(emailDiff ?? 0) > 0 && (
+        <form action={correctPastEmailFields} className="card">
+          {hidden}
+          <h2 style={{ marginTop: 0 }}>過去の回答のメール項目</h2>
+          <p className="small">
+            まだ人物に紐づいていない過去の回答のうち {Number(emailDiff)}件は、メールとして扱う項目が今の対応づけと違うか、受付時の記録がありません。
+            人物を完全に削除するときは、受付時の項目で本人の回答かどうかを判断します（記録がない回答は自動では消しません）。
+          </p>
+          <label className="row small" style={{ color: "var(--text)" }}>
+            <input type="checkbox" name="confirm" required />
+            過去の回答も、今の対応づけで扱ってよい（以前の設定が誤りだった場合など）
+          </label>
+          <p className="small muted">これから受け付ける回答の使い方を変えただけのときは、実行しないでください。別の人の回答を削除するおそれがあります。</p>
+          <button className="btn-secondary btn-small">過去の回答を訂正</button>
+        </form>
+      )}
 
       {admin && (
         <form action={deleteConnection} className="card">
