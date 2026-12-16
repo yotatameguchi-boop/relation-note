@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { getUser, requireMembership, can, canManageSharing, getFeatures } from "@/lib/auth";
+import { getUser, requireMembership, can, canManageSharing, getFeatures, hasPerm } from "@/lib/auth";
 import { formatCustomValue, type FieldDef } from "@/lib/customFields";
 import { memberList } from "@/lib/members";
 import { nowMs } from "@/lib/format";
@@ -62,7 +62,15 @@ export default async function PersonPage({ params, searchParams }: {
       .eq("organization_id", orgId).eq("person_id", personId).order("status").order("due_date", { nullsFirst: false }),
     memberList(orgId),
   ]);
-  const fields = (defsRes.data ?? []) as FieldDef[];
+  const canSensitive = hasPerm(m, "view_sensitive");
+  const allFields = (defsRes.data ?? []) as FieldDef[];
+  const hiddenSensitive = !canSensitive && allFields.some((f) => f.sensitive && !f.archived);
+  // 権限がない人には要配慮の項目を入力欄ごと出さない（送信もされない）
+  const fields = canSensitive ? allFields : allFields.filter((f) => !f.sensitive);
+  const sensitiveVals = canSensitive && allFields.some((f) => f.sensitive)
+    ? ((await supabase.from("person_sensitive_fields").select("vals").eq("organization_id", orgId).eq("person_id", personId).maybeSingle()).data?.vals ?? {}) as Record<string, unknown>
+    : {};
+  const customVals = { ...(p.custom_fields ?? {}), ...sensitiveVals } as Record<string, unknown>;
   const tagSet = new Set((myTags.data ?? []).map((t) => t.tag_id));
   const hidden = (<><input type="hidden" name="orgId" value={orgId} /><input type="hidden" name="personId" value={personId} /></>);
   const participations = (parts.data ?? []).map((x) => ({ ...x, event: x.events as unknown as { id: string; title: string; starts_at: string } }))
@@ -171,14 +179,15 @@ export default async function PersonPage({ params, searchParams }: {
             <form action={saveCustomFields}>
               <input type="hidden" name="orgId" value={orgId} /><input type="hidden" name="back" value={url} />
               <input type="hidden" name="entity" value="person" /><input type="hidden" name="record_id" value={personId} />
-              <CustomFieldInputs defs={fields} values={p.custom_fields ?? {}} />
+              <CustomFieldInputs defs={fields} values={customVals} />
               <button className="btn-secondary">項目を保存</button>
             </form>
           ) : (
             <table className="small"><tbody>{fields.filter((f) => !f.archived).map((f) => (
-              <tr key={f.key}><th>{f.label}</th><td>{formatCustomValue(f, p.custom_fields?.[f.key])}</td></tr>
+              <tr key={f.key}><th>{f.label}{f.sensitive && <span className="badge" style={{ marginLeft: 6 }}>要配慮</span>}</th><td>{formatCustomValue(f, customVals[f.key])}</td></tr>
             ))}</tbody></table>
           )}
+          {hiddenSensitive && <p className="small muted" style={{ marginBottom: 0 }}>要配慮の項目は、「要配慮情報の閲覧」権限を持つ人だけに表示されます。</p>}
         </div>
         <div className="card">
           <h2 style={{ marginTop: 0 }}>所属企業</h2>
@@ -321,6 +330,17 @@ export default async function PersonPage({ params, searchParams }: {
               </details>
             );
           })}
+        </div>
+      )}
+
+      {can(m, "admin") && (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>本人へのデータ開示</h2>
+          <p className="small muted">本人から「自分のデータを見せてほしい」と求められたときに、この人物について組織が持っている情報（連絡先・タグ・項目・メモ・参加履歴・やりとり・応募回答・メール送信記録など）を1つのファイルにまとめて出力します。出力したことは操作履歴に残ります。{canSensitive ? "要配慮の項目も含みます。" : "要配慮の項目は、閲覧権限を持つ人が出力したときだけ含まれます。"}</p>
+          <div className="row">
+            <a className="btn btn-secondary" href={`/api/orgs/${orgId}/people/${personId}/export`}>JSONで出力</a>
+            <a className="btn btn-secondary" href={`/api/orgs/${orgId}/people/${personId}/export?format=html`} target="_blank" rel="noopener">印刷用の画面を開く</a>
+          </div>
         </div>
       )}
 

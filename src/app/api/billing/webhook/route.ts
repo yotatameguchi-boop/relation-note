@@ -7,7 +7,7 @@ export const runtime = "nodejs";
 /**
  * Stripe からの通知。署名を確かめ、イベントIDで1回だけ処理する。
  * 組織は Stripe 側に保存した metadata.organization_id（無ければ顧客ID）で特定する。
- * 処理に失敗したら 500 を返し、Stripe の再送に任せる（記録したイベントは取り消す）。
+ * 処理に失敗したら 500 を返し、Stripe の再送に任せる（記録と反映は同じトランザクションなので、失敗時は何も残らない）。
  */
 type Event = { id: string; type: string; data: { object: Record<string, unknown> } };
 
@@ -19,6 +19,14 @@ export async function POST(req: Request) {
   const event = JSON.parse(text) as Event;
   const db = createAdminClient();
   const obj = event.data.object;
+
+  // 決済画面が支払われずに失効したら「決済の手続き中」の保留を解く（停止組織の削除を止めている）。
+  // 完了したときは、契約の反映と同じトランザクションで解く（下の apply_stripe_event）
+  if (event.type === "checkout.session.expired") {
+    const { error } = await db.rpc("close_checkout_session", { sid: obj.id as string, p_outcome: "expired" });
+    if (error) return NextResponse.json({ error: "internal_error" }, { status: 500 });
+    return NextResponse.json({ status: "ok" });
+  }
 
   // 通知の順序は保証されないため、本文の状態ではなく Stripe から最新の契約を取り直して反映する
   // 請求書の契約IDは API の版によって位置が違う（2025-03 以降は parent.subscription_details 側）
@@ -47,21 +55,25 @@ export async function POST(req: Request) {
   }
 
   const s = subscriptionSummary(sub);
-  const { data: fresh, error: recErr } = await db.rpc("record_billing_event", {
-    event_id: event.id, org: orgId, event_type: event.type,
-    det: { status: s.status, cycle: s.cycle, period_end: s.periodEnd, cancel_at_period_end: s.cancelAtPeriodEnd },
-  });
-  if (recErr) return NextResponse.json({ error: "internal_error" }, { status: 500 });
-  if (!fresh) return NextResponse.json({ status: "duplicate" });
+  const det = { status: s.status, cycle: s.cycle, period_end: s.periodEnd, cancel_at_period_end: s.cancelAtPeriodEnd };
 
-  const { error } = await db.rpc("apply_stripe_subscription", {
-    org: orgId, customer: sub.customer, subscription: sub.id, sub_status: s.status,
+  // イベントの重複判定と記録・契約の反映・決済画面の保留の解除（完了の通知のとき）を、1つのトランザクションで行う。
+  // 途中で失敗すれば何も残らないので、500 を返して Stripe の再送でやり直す。
+  // 削除中・削除済みの組織あて（停止90日後の削除の開始後に入金があった等）は、組織なしで記録し、運営者が返金を判断する
+  const { data: applied, error } = await db.rpc("apply_stripe_event", {
+    event_id: event.id, event_type: event.type, det, org: orgId,
+    customer: sub.customer, subscription: sub.id, sub_status: s.status,
     cycle: s.cycle, period_end: s.periodEnd, cancel_at_end: s.cancelAtPeriodEnd,
+    checkout_session: event.type === "checkout.session.completed" ? (obj.id as string) : null,
   });
   if (error) {
-    await db.from("billing_events").delete().eq("id", event.id);
     console.error("stripe webhook apply failed", event.type, error.code);
     return NextResponse.json({ error: "internal_error" }, { status: 500 });
+  }
+  if (applied === "duplicate") return NextResponse.json({ status: "duplicate" });
+  if (applied === "deleted_organization") {
+    console.error("stripe webhook: event for deleted or deleting organization — check for refund", event.type, event.id);
+    return NextResponse.json({ status: "deleted_organization" });
   }
   return NextResponse.json({ status: "ok" });
 }
