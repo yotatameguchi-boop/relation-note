@@ -9,6 +9,11 @@ export type OpsHealth = {
   emails_failed_24h: number;
   connectors_in_error: number;
   db_size_mb: number;
+  /** 24時間を過ぎても消えていない CSV 出力ファイル（ワーカーの掃除が止まっている） */
+  exports_pending_removal?: number;
+  /** 最後のバックアップからの時間。一度も記録がなければ null（バックアップの自動化を設定する前は警告しない） */
+  backup_hours_since?: number | null;
+  backup_encrypted?: boolean | null;
   orgs: { active: number; suspended: number; past_due: number };
 };
 
@@ -21,6 +26,8 @@ export const LIMITS = {
   cronFailures1h: 3,
   emailsFailed24h: 20,
   dbSizeMb: 400,
+  // 毎日取る想定。PC の電源が切れていた日を1日見込んで、2日を過ぎたら知らせる
+  backupStaleHours: 48,
 };
 
 export function evaluateHealth(h: OpsHealth) {
@@ -33,6 +40,9 @@ export function evaluateHealth(h: OpsHealth) {
   if (h.cron_failures_1h >= LIMITS.cronFailures1h) problems.push(`cron_failures_1h:${h.cron_failures_1h}`);
   if (h.emails_failed_24h >= LIMITS.emailsFailed24h) problems.push(`emails_failed_24h:${h.emails_failed_24h}`);
   if (h.db_size_mb >= LIMITS.dbSizeMb) problems.push(`db_size:${h.db_size_mb}MB`);
+  if ((h.exports_pending_removal ?? 0) > 0) problems.push(`exports_not_removed:${h.exports_pending_removal}`);
+  if (h.backup_hours_since != null && Number(h.backup_hours_since) > LIMITS.backupStaleHours) problems.push(`backup_stale:${h.backup_hours_since}h`);
+  if (h.backup_hours_since != null && h.backup_encrypted === false) problems.push("backup_not_encrypted");
   // down は「DB に届かない」ときだけ（route 側で判定）。ここでは画面は使えるが裏の処理に問題がある状態を degraded とする
   return { status: problems.length ? "degraded" : "ok", problems } as { status: "ok" | "degraded" | "down"; problems: string[] };
 }

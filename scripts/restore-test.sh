@@ -1,15 +1,28 @@
 #!/usr/bin/env bash
 # バックアップからの復元試験。手元に「空の Supabase」を別に立て、バックアップを流し込み、件数・ログイン・権限・ファイルを確かめる。
-#   scripts/restore-test.sh <バックアップのフォルダ> [ログイン確認に使う env（DEMO_LOGIN_* か DEV_LOGIN_*）]
+#   scripts/restore-test.sh <バックアップ（.tar.gz.enc か、暗号化前のフォルダ）> [ログイン確認に使う env（DEMO_LOGIN_* か DEV_LOGIN_*）]
+#   暗号化したバックアップは、HMAC を照合してから作業フォルダに復号する（合言葉はキーチェーンか BACKUP_PASSPHRASE）
 # 復元先は使い捨て（ポート 566xx・project_id npo-crm-restore）。終わったら止めて消す（KEEP=1 なら残す）。
 # 本番の障害時も同じ手順で、新しい Supabase プロジェクトへ復元する（README「バックアップと復元」）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-SRC="$(cd "$1" && pwd)"
 LOGIN_ENV="${2:-.env.remote}"
 WORK="${RESTORE_WORKDIR:-$(mktemp -d -t npo-crm-restore)}"
 t0=$(date +%s)
 step() { echo "[$(( $(date +%s) - t0 ))s] $*"; }
+
+if [ -f "$1" ]; then
+  . scripts/lib/backup-crypto.sh
+  BACKUP_KEY="$(backup_passphrase || true)"
+  [ -n "$BACKUP_KEY" ] || { echo "暗号化の合言葉がありません（キーチェーンの relationnote-backup か BACKUP_PASSPHRASE）" >&2; exit 1; }
+  step "バックアップを照合して復号（$1）"
+  ( umask 077; mkdir -p "$WORK/backup" )
+  backup_decrypt "$1" | tar -xzf - -C "$WORK/backup"
+  SRC="$(find "$WORK/backup" -mindepth 1 -maxdepth 1 -type d | head -1)"
+  trap 'rm -rf "$WORK/backup"' EXIT
+else
+  SRC="$(cd "$1" && pwd)"
+fi
 
 step "復元先を起動（$WORK）"
 mkdir -p "$WORK/supabase"
@@ -21,7 +34,7 @@ for f in postgres-version gotrue-version storage-version rest-version; do
   [ -f "supabase/.temp/$f" ] && cp "supabase/.temp/$f" "$WORK/supabase/.temp/$f"
 done
 supabase start --workdir "$WORK" -x studio,imgproxy,mailpit,edge-runtime,logflare,vector,supavisor,realtime,postgres-meta >/dev/null
-trap '[ "${KEEP:-0}" = 1 ] || supabase stop --workdir "$WORK" --no-backup >/dev/null 2>&1 || true' EXIT
+trap 'rm -rf "$WORK/backup"; [ "${KEEP:-0}" = 1 ] || supabase stop --workdir "$WORK" --no-backup >/dev/null 2>&1 || true' EXIT
 eval "$(supabase status --workdir "$WORK" -o env | grep -E '^(API_URL|DB_URL|ANON_KEY|SERVICE_ROLE_KEY)=')"
 t_up=$(date +%s)
 
