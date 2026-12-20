@@ -6,10 +6,11 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { env } from "@/lib/env";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 import { PRICING, withTax, yen } from "@/lib/legal";
-import { BILLING_EVENT_LABEL, STRIPE_STATUS_LABEL, SUBSCRIPTION_LABEL } from "@/lib/billing";
+import { BILLING_EVENT_LABEL, orgDeletionDue, STRIPE_STATUS_LABEL, SUBSCRIPTION_LABEL, SUSPENDED_RETENTION_DAYS, type OrgBilling } from "@/lib/billing";
 import { billingConfigured, createCheckoutSession, createCustomer, createPortalSession, isTestMode } from "@/lib/stripe";
 import { Flash } from "@/components/ui";
 
+const DELETING_MESSAGE = "停止から90日を過ぎたため、この組織のデータの削除を始めています。お申し込みはできません。";
 const fail = (orgId: string, msg: string) => redirect(`/orgs/${orgId}/billing?error=${encodeURIComponent(msg)}`);
 
 /** 申し込み：Stripe の決済画面へ移動する（カード情報は Stripe の画面で入力し、当サービスには届かない） */
@@ -21,9 +22,16 @@ async function subscribe(fd: FormData) {
   const user = await requireUser();
   if (!billingConfigured()) fail(orgId, "決済の設定が済んでいません。");
   const admin = createAdminClient();
-  const { data: org } = await admin.from("organizations").select("name, stripe_customer_id, subscription_status, trial_ends_at").eq("id", orgId).single();
+  const { data: org } = await admin.from("organizations").select("name, stripe_customer_id, subscription_status, trial_ends_at, purge_started_at").eq("id", orgId).single();
   if (!org) fail(orgId, "組織が見つかりません。");
+  if (org!.purge_started_at) fail(orgId, DELETING_MESSAGE);
   if (["active", "past_due", "unpaid", "complimentary"].includes(org!.subscription_status)) fail(orgId, "すでに契約中です。変更は「契約の変更・解約」から行えます。");
+  // 決済画面の期限は1時間。発行前に DB で「決済の手続き中」を記録し、その間は組織の削除を始めない。
+  // 削除が先に始まっていれば発行しない（begin_checkout が null を返す）
+  const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+  const { data: hold, error: holdErr } = await admin.rpc("begin_checkout", { org: orgId, session_expires: expiresAt.toISOString() });
+  if (holdErr) fail(orgId, "決済画面を開けませんでした。時間をおいてもう一度お試しください。");
+  if (!hold) fail(orgId, DELETING_MESSAGE);
   let url = "";
   try {
     let customer = org!.stripe_customer_id as string | null;
@@ -37,9 +45,12 @@ async function subscribe(fd: FormData) {
       orgId, customer, cycle, trialEnd,
       successUrl: `${base}?ok=${encodeURIComponent("お申し込みを受け付けました。反映まで数秒かかることがあります。")}`,
       cancelUrl: base,
+      expiresAt,
     });
+    await admin.rpc("attach_checkout_session", { rid: hold, sid: session.id });
     url = session.url;
   } catch (e) {
+    await admin.rpc("attach_checkout_session", { rid: hold, sid: null });
     console.error("checkout failed", (e as Error).message);
     fail(orgId, "決済画面を開けませんでした。時間をおいてもう一度お試しください。");
   }
@@ -52,7 +63,8 @@ async function portal(fd: FormData) {
   const orgId = String(fd.get("orgId"));
   await requireMembership(orgId, "owner");
   const admin = createAdminClient();
-  const { data: org } = await admin.from("organizations").select("stripe_customer_id").eq("id", orgId).single();
+  const { data: org } = await admin.from("organizations").select("stripe_customer_id, purge_started_at").eq("id", orgId).single();
+  if (org?.purge_started_at) fail(orgId, DELETING_MESSAGE);
   if (!org?.stripe_customer_id) fail(orgId, "まだお申し込みがありません。");
   let url = "";
   try {
@@ -70,7 +82,7 @@ export default async function Billing({ params, searchParams }: { params: Promis
   await requireMembership(orgId, "owner");
   const supabase = await createClient();
   const [{ data: org }, { data: events }] = await Promise.all([
-    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, billing_cycle, stripe_customer_id, plans(name)").eq("id", orgId).single(),
+    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, suspended_at, purge_started_at, billing_cycle, stripe_customer_id, plans(name)").eq("id", orgId).single(),
     supabase.from("billing_events").select("id, type, detail, received_at").eq("organization_id", orgId).order("received_at", { ascending: false }).limit(10),
   ]);
   if (!org) return null;
@@ -97,6 +109,12 @@ export default async function Billing({ params, searchParams }: { params: Promis
             {SUBSCRIPTION_LABEL[org.subscription_status] ?? org.subscription_status}{org.status === "suspended" ? "（停止中：閲覧・出力のみ）" : ""}
           </span>
         </div>
+        {orgDeletionDue(org as unknown as OrgBilling) && (
+          <p className="small" style={{ marginTop: 8 }}>
+            契約切れで停止してから{SUSPENDED_RETENTION_DAYS}日たつと、組織のデータ（人物・イベント・写真・履歴など）をすべて削除します。
+            削除予定日：<strong>{fmtDate(orgDeletionDue(org as unknown as OrgBilling)!)}</strong>（30日前と7日前にも画面とメールでお知らせします）
+          </p>
+        )}
         <table className="small" style={{ marginTop: 12 }}><tbody>
           <tr><th>プラン</th><td>{(org.plans as unknown as { name: string } | null)?.name ?? "—"}</td></tr>
           {org.subscription_status === "trialing" && <tr><th>無料期間</th><td>{fmtDateTime(org.trial_ends_at)} まで</td></tr>}
@@ -109,7 +127,9 @@ export default async function Billing({ params, searchParams }: { params: Promis
         </tbody></table>
       </div>
 
-      {!subscribed && (
+      {org.purge_started_at && <div className="notice notice-danger small">{DELETING_MESSAGE}</div>}
+
+      {!subscribed && !org.purge_started_at && (
         <div className="card">
           <h2 style={{ marginTop: 0 }}>標準プランに申し込む</h2>
           <p className="small">
