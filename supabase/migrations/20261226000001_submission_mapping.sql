@@ -2,7 +2,9 @@
 -- 対応づけは後から変えられる。確認待ち・処理前の回答を「今の対応づけ」で読むと、項目の用途を入れ替えたあとに
 -- 予備欄のアドレスが本人のメールとして登録される（質問名を変えたあとは氏名も読めなくなる）。
 -- email_fields（完全削除・自動削除の判断に使う）と同じ時点の対応づけを、回答ごとに残して使う。
---   null：受付時の対応づけが分からない、または氏名の対応が未設定のまま保留中。今の対応づけで処理し、処理した時点の対応づけを記録する
+--   null で保留中：氏名の対応が未設定のまま受け付けた。対応が決まったあとの対応づけで処理し、それを記録する
+--   null で処理済み（確認待ち・エラー）：この記録を始める前の回答。受付時の対応づけが分からないので、紐づけ・新規登録はできない。
+--     担当者が今の対応づけを確認して「処理し直す」を選ぶと、今の対応づけで名寄せし直して記録する
 alter table public.form_submissions add column field_mapping jsonb;
 
 create or replace function public.trg_submission_email_fields() returns trigger
@@ -120,7 +122,7 @@ begin
   return result;
 end $$;
 
--- 確認待ちの解決（受付時の対応づけを使う。処理し直すときは、前回の候補を消してから今の対応づけで名寄せする）
+-- 確認待ちの解決（受付時の対応づけを使い、分からなければ紐づけ・新規登録を断る。処理し直すときは、前回の候補を消してから今の対応づけで名寄せする）
 create or replace function public.resolve_submission(sub_id uuid, action text, target_person uuid default null)
 returns void language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -136,6 +138,7 @@ begin
   select * into c from public.form_connections where id = sub.connection_id;
   m := public.map_submission(sub.raw, coalesce(sub.field_mapping, c.field_mapping));
 
+  if action in ('link', 'create') and sub.field_mapping is null then raise exception 'mapping_unknown'; end if;
   if action = 'link' then
     if not exists (select 1 from public.people where organization_id = sub.organization_id and id = target_person) then
       raise exception 'not_found';

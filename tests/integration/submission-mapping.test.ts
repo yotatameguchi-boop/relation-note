@@ -66,6 +66,33 @@ describe("対応づけを変えたあとの、変更前に受け付けた回答"
     expect(await emails(pid)).toEqual(["shared@example.org"]);
   });
 
+  it("質問名を変えたあとに、メール未登録の人物へ紐づけてもメールが入る", async () => {
+    const p = must(await owner.client.rpc("create_person", { org, data: { full_name: "改名 本人" } })) as string;
+    const f = await form(BEFORE);
+    const s = await receive(f, { 氏名: "改名 本人", メール: "rename@example.org", 予備: "rename-b@example.org" });
+    expect(await apply(s)).toBe("needs_review");
+    await remap(f, { 氏名: "full_name", 本人メール: "email", 予備: "attr:予備" });
+    await resolve(s, "link", p);
+    expect(await emails(p)).toEqual(["rename@example.org"]);
+  });
+
+  it("受付時の対応づけが分からない回答は、確認して処理し直すまで紐づけ・新規登録できない", async () => {
+    const p = await person("不明 新姓", "legacy@example.org");
+    const f = await form(BEFORE);
+    const s = await receive(f, { 氏名: "不明 旧姓", メール: "legacy@example.org", 予備: "legacy-b@example.org" });
+    expect(await apply(s)).toBe("needs_review");
+    must(await admin.from("form_submissions").update({ field_mapping: null }).eq("id", s).select("id"));
+    for (const [action, target] of [["link", p], ["create", null]] as const) {
+      const { error } = await owner.client.rpc("resolve_submission", { sub_id: s, action, target_person: target });
+      expect(error?.message).toBe("mapping_unknown");
+    }
+    expect(await emails(p)).toEqual(["legacy@example.org"]);
+    expect(await row(s)).toMatchObject({ status: "needs_review", person_id: null });
+    await resolve(s, "retry");
+    await resolve(s, "link", p);
+    expect(await emails(p)).toEqual(["legacy@example.org"]);
+  });
+
   it("処理前だった回答も、受付時の対応づけで名寄せする", async () => {
     const p = await person("保留 本人", "held-a@example.org");
     const f = await form(BEFORE);

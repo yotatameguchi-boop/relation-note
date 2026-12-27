@@ -15,6 +15,7 @@ const MESSAGES: Record<string, string> = {
   invalid_role: "その権限は設定できません。",
   batch_already_started: "この取り込みはすでに開始されています。",
   already_resolved: "この回答はすでに処理済みです。",
+  mapping_unknown: "この回答は、受付時の項目の対応が分かりません。今の項目対応を確認してから「処理し直す」を選んでください。",
   already_queued: "すでに解析待ちです。",
   not_dead: "隔離されたジョブのみ再実行できます。",
   upload_expired: "アップロードの期限が切れました。もう一度選び直してください。",

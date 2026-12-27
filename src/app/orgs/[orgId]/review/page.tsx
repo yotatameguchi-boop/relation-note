@@ -73,6 +73,7 @@ export default async function Review({ params, searchParams }: { params: Promise
         const raw = Object.entries(s.raw as Record<string, string>).filter(([, v]) => v);
         // 回答は受付時の対応づけで人物に入る。受付後に設定が変わった項目は、処理し直すかを担当者が選ぶ
         const current = conn?.field_mapping ?? {};
+        const unknown = !s.field_mapping; // 記録を始める前の回答。確認して処理し直すまで、紐づけ・新規登録はできない
         const used = (s.field_mapping as Record<string, string> | null) ?? current;
         const changed = raw.map(([k]) => k).filter((k) => (used[k] || "ignore") !== (current[k] || "ignore"));
         return (
@@ -89,6 +90,11 @@ export default async function Review({ params, searchParams }: { params: Promise
                 </tr>
               ))}
             </tbody></table>
+            {unknown && s.status === "needs_review" && (
+              <p className="small muted">
+                この回答は、受付時の項目の対応が分かりません。表の（ ）は今の対応です。別の項目のアドレスを本人のメールとして登録しないよう、正しいことを確かめてから処理し直してください。
+              </p>
+            )}
             {changed.length > 0 && (
               <p className="small muted">
                 この回答を受け付けたあとに、項目の対応が変わりました（{changed.map((k) => `${k}：${targetLabel(used[k])} → ${targetLabel(current[k])}`).join("、")}）。
@@ -98,7 +104,7 @@ export default async function Review({ params, searchParams }: { params: Promise
             <form action={resolve} className="stack">
               <input type="hidden" name="orgId" value={orgId} />
               <input type="hidden" name="subId" value={s.id} />
-              {(s.candidate_person_ids as string[]).map((pid) => {
+              {!unknown && (s.candidate_person_ids as string[]).map((pid) => {
                 const c = byId.get(pid);
                 if (!c) return null;
                 return (
@@ -110,8 +116,11 @@ export default async function Review({ params, searchParams }: { params: Promise
                   </label>
                 );
               })}
-              {s.status === "needs_review" && (
+              {s.status === "needs_review" && !unknown && (
                 <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="create" required />別人として新しく登録する</label>
+              )}
+              {s.status === "needs_review" && unknown && (
+                <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="retry" required />今の項目対応が正しいことを確認し、処理し直す</label>
               )}
               {s.status === "needs_review" && changed.length > 0 && (
                 <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="retry" required />今の項目対応で処理し直す（受付時の設定が誤りだった場合）</label>
