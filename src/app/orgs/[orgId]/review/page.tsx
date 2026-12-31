@@ -9,6 +9,7 @@ import { Flash, StatusBadge } from "@/components/ui";
 import { TARGET_FIELDS } from "@/lib/csv";
 
 const FIELD_LABEL: Record<string, string> = Object.fromEntries(TARGET_FIELDS.map((f) => [f.value, f.label]));
+const targetLabel = (t: string | undefined) => FIELD_LABEL[t || "ignore"] ?? t;
 
 async function resolve(fd: FormData) {
   "use server";
@@ -41,7 +42,7 @@ export default async function Review({ params, searchParams }: { params: Promise
   const supabase = await createClient();
   const [{ data: subs }, { count: held }] = await Promise.all([
     supabase.from("form_submissions")
-      .select("id, raw, status, error, match_reason, candidate_person_ids, received_at, submitted_at, form_connections(name, field_mapping)")
+      .select("id, raw, status, error, match_reason, candidate_person_ids, field_mapping, received_at, submitted_at, form_connections(name, field_mapping)")
       .eq("organization_id", orgId).eq("status", status).order("received_at").limit(50),
     supabase.from("form_submissions").select("id", { count: "exact", head: true })
       .eq("organization_id", orgId).eq("status", "pending").not("error", "is", null),
@@ -69,6 +70,12 @@ export default async function Review({ params, searchParams }: { params: Promise
       {(subs ?? []).length === 0 && <div className="card muted">該当する回答はありません。</div>}
       {(subs ?? []).map((s) => {
         const conn = s.form_connections as unknown as { name: string; field_mapping: Record<string, string> } | null;
+        const raw = Object.entries(s.raw as Record<string, string>).filter(([, v]) => v);
+        // 回答は受付時の対応づけで人物に入る。受付後に設定が変わった項目は、処理し直すかを担当者が選ぶ
+        const current = conn?.field_mapping ?? {};
+        const unknown = !s.field_mapping; // 記録を始める前の回答。確認して処理し直すまで、紐づけ・新規登録はできない
+        const used = (s.field_mapping as Record<string, string> | null) ?? current;
+        const changed = raw.map(([k]) => k).filter((k) => (used[k] || "ignore") !== (current[k] || "ignore"));
         return (
           <div key={s.id} className="card">
             <div className="spread small">
@@ -76,17 +83,28 @@ export default async function Review({ params, searchParams }: { params: Promise
               <span><StatusBadge status={s.status} /> {s.error ?? MATCH_REASON_LABEL[s.match_reason ?? ""]}</span>
             </div>
             <table className="small" style={{ margin: "8px 0" }}><tbody>
-              {Object.entries(s.raw as Record<string, string>).filter(([, v]) => v).slice(0, 12).map(([k, v]) => (
+              {raw.slice(0, 12).map(([k, v]) => (
                 <tr key={k}>
-                  <th style={{ width: "30%" }}>{k}{conn?.field_mapping?.[k] && !conn.field_mapping[k].startsWith("attr:") && <span className="muted">（{FIELD_LABEL[conn.field_mapping[k]] ?? conn.field_mapping[k]}）</span>}</th>
+                  <th style={{ width: "30%" }}>{k}{used[k] && !used[k].startsWith("attr:") && <span className="muted">（{targetLabel(used[k])}）</span>}</th>
                   <td>{v}</td>
                 </tr>
               ))}
             </tbody></table>
+            {unknown && s.status === "needs_review" && (
+              <p className="small muted">
+                この回答は、受付時の項目の対応が分かりません。表の（ ）は今の対応です。別の項目のアドレスを本人のメールとして登録しないよう、正しいことを確かめてから処理し直してください。
+              </p>
+            )}
+            {changed.length > 0 && (
+              <p className="small muted">
+                この回答を受け付けたあとに、項目の対応が変わりました（{changed.map((k) => `${k}：${targetLabel(used[k])} → ${targetLabel(current[k])}`).join("、")}）。
+                紐づけ・新規登録には、受付時の対応を使います。
+              </p>
+            )}
             <form action={resolve} className="stack">
               <input type="hidden" name="orgId" value={orgId} />
               <input type="hidden" name="subId" value={s.id} />
-              {(s.candidate_person_ids as string[]).map((pid) => {
+              {!unknown && (s.candidate_person_ids as string[]).map((pid) => {
                 const c = byId.get(pid);
                 if (!c) return null;
                 return (
@@ -98,8 +116,14 @@ export default async function Review({ params, searchParams }: { params: Promise
                   </label>
                 );
               })}
-              {s.status === "needs_review" && (
+              {s.status === "needs_review" && !unknown && (
                 <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="create" required />別人として新しく登録する</label>
+              )}
+              {s.status === "needs_review" && unknown && (
+                <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="retry" required />今の項目対応が正しいことを確認し、処理し直す</label>
+              )}
+              {s.status === "needs_review" && changed.length > 0 && (
+                <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="retry" required />今の項目対応で処理し直す（受付時の設定が誤りだった場合）</label>
               )}
               {s.status === "error" && (
                 <label className="row" style={{ color: "var(--text)" }}><input type="radio" name="decision" value="retry" required />（項目対応を直した後に）再処理する</label>
