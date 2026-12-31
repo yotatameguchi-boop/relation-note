@@ -55,6 +55,11 @@ supabase db dump --db-url "$DB_URL" --role-only -f "$OUT/roles.sql"
 supabase db dump --db-url "$DB_URL" -f "$OUT/schema.sql"
 supabase db dump --db-url "$DB_URL" --data-only --use-copy -f "$OUT/data.sql"
 
+# schema.sql の復元結果を独立に照合するため、実効権限を COPY 形式で保存する。
+psql "$DB_URL" -Xq -v ON_ERROR_STOP=1 -f scripts/lib/public-access.sql \
+  -c "COPY (SELECT * FROM pg_temp.public_access) TO STDOUT" > "$OUT/public-access.tsv"
+test -s "$OUT/public-access.tsv"
+
 ENV_FILE=$STORAGE_ENV node scripts/storage-sync.mjs download "$OUT/storage"
 
 {
