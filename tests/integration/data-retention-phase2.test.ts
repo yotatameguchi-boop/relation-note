@@ -7,6 +7,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { orgDeletionDue, type OrgBilling } from "@/lib/billing";
 import { admin, join, must, newOrg, newUser, type TestUser } from "./helpers";
 
 const DB_URL = process.env.SUPABASE_DB_URL ?? "postgresql://postgres:postgres@127.0.0.1:55622/postgres";
@@ -284,6 +285,26 @@ describe("停止中の組織の自動削除", () => {
     expect((n.recipients as { email: string }[]).map((r) => r.email)).toEqual([owner.email]);
     expect((await owner.client.rpc("worker_retention_notice", { job: (await jobsOf(org3, "retention_notice"))[1].id })).error).not.toBeNull();
     expect((await owner.client.rpc("worker_mark_notice_sent", { job: (await jobsOf(org3, "retention_notice"))[1].id, p_due: new Date().toISOString() })).error).not.toBeNull();
+  });
+
+  it("最後の予告が遅れても、画面の削除予定日はメールに書いた日付と同じになる", async () => {
+    const o = await newOrg(owner, "予告が遅れた団体");
+    suspend(o, 61);
+    must(await admin.rpc("process_suspended_orgs"));
+    await sendNotice((await jobsOf(o, "retention_notice"))[0]);
+    await finish(await queuedNotices(o));
+    // 画面と同じ読み方（オーナーの権限）
+    const screen = async () => orgDeletionDue(must(await owner.client.from("organizations")
+      .select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, suspended_at, purge_started_at, org_retention_notices(stage, due_at, notified_at)")
+      .eq("id", o).single()) as unknown as OrgBilling);
+    suspend(o, 86);
+    must(await admin.rpc("process_suspended_orgs"));
+    expect(await screen()).toEqual({ at: null }); // まだ送っていない
+    const job = (await queuedNotices(o))[0];
+    const mail = must(await admin.rpc("worker_retention_notice", { job: job.id })) as { due_at: string };
+    must(await admin.rpc("worker_mark_notice_sent", { job: job.id, p_due: mail.due_at }));
+    expect(Date.parse((await screen())!.at!)).toBe(Date.parse(mail.due_at));
+    must(await admin.from("organizations").delete().eq("id", o).select("id"));
   });
 
   it("予告メールを送れていない（メール未設定・失敗）間は、期限を過ぎても削除せず、翌日に送り直す", async () => {

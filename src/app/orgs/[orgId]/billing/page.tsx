@@ -6,7 +6,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { env } from "@/lib/env";
 import { fmtDate, fmtDateTime } from "@/lib/format";
 import { PRICING, withTax, yen } from "@/lib/legal";
-import { BILLING_EVENT_LABEL, orgDeletionDue, STRIPE_STATUS_LABEL, SUBSCRIPTION_LABEL, SUSPENDED_RETENTION_DAYS, type OrgBilling } from "@/lib/billing";
+import { BILLING_EVENT_LABEL, FINAL_NOTICE_DAYS, orgDeletionDue, STRIPE_STATUS_LABEL, SUBSCRIPTION_LABEL, SUSPENDED_RETENTION_DAYS, type OrgBilling } from "@/lib/billing";
 import { billingConfigured, createCheckoutSession, createCustomer, createPortalSession, isTestMode } from "@/lib/stripe";
 import { Flash } from "@/components/ui";
 
@@ -82,10 +82,11 @@ export default async function Billing({ params, searchParams }: { params: Promis
   await requireMembership(orgId, "owner");
   const supabase = await createClient();
   const [{ data: org }, { data: events }] = await Promise.all([
-    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, suspended_at, purge_started_at, billing_cycle, stripe_customer_id, plans(name)").eq("id", orgId).single(),
+    supabase.from("organizations").select("status, billing_suspended, subscription_status, trial_ends_at, current_period_end, cancel_at_period_end, suspended_at, purge_started_at, org_retention_notices(stage, due_at, notified_at), billing_cycle, stripe_customer_id, plans(name)").eq("id", orgId).single(),
     supabase.from("billing_events").select("id, type, detail, received_at").eq("organization_id", orgId).order("received_at", { ascending: false }).limit(10),
   ]);
   if (!org) return null;
+  const deletion = orgDeletionDue(org as unknown as OrgBilling);
   const ready = billingConfigured();
   // Stripe 側の解約予約中は active のまま。canceled は期間が終わった状態なので、申し込み直せる
   const subscribed = ["active", "past_due", "unpaid", "complimentary"].includes(org.subscription_status);
@@ -109,10 +110,12 @@ export default async function Billing({ params, searchParams }: { params: Promis
             {SUBSCRIPTION_LABEL[org.subscription_status] ?? org.subscription_status}{org.status === "suspended" ? "（停止中：閲覧・出力のみ）" : ""}
           </span>
         </div>
-        {orgDeletionDue(org as unknown as OrgBilling) && (
+        {deletion && !org.purge_started_at && (
           <p className="small" style={{ marginTop: 8 }}>
             契約切れで停止してから{SUSPENDED_RETENTION_DAYS}日たつと、組織のデータ（人物・イベント・写真・履歴など）をすべて削除します。
-            削除予定日：<strong>{fmtDate(orgDeletionDue(org as unknown as OrgBilling)!)}</strong>（30日前と7日前にも画面とメールでお知らせします）
+            {deletion.at
+              ? <>削除予定日：<strong>{fmtDate(deletion.at)}</strong>（30日前と7日前にもメールでお知らせします。メールの送信が遅れたときは、その分あとになります）</>
+              : <>削除予定日：<strong>予告メールの送信から少なくとも{FINAL_NOTICE_DAYS}日後</strong>（最後の予告メールをまだお送りしていません）</>}
           </p>
         )}
         <table className="small" style={{ marginTop: 12 }}><tbody>

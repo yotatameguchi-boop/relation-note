@@ -34,7 +34,7 @@ describe("停止中の組織の削除予定日", () => {
     current_period_end: null, cancel_at_period_end: false, suspended_at: "2026-10-01T00:00:00Z",
   };
   it("契約切れで停止した日から90日後", () => {
-    expect(orgDeletionDue(base)).toBe("2026-12-30T00:00:00.000Z");
+    expect(orgDeletionDue(base, Date.parse("2026-10-10T00:00:00Z"))).toEqual({ at: "2026-12-30T00:00:00.000Z" });
     expect(orgDeletionDue({ ...base, billing_suspended: false })).toBeNull();
     expect(orgDeletionDue({ ...base, suspended_at: null })).toBeNull();
   });
@@ -43,6 +43,27 @@ describe("停止中の組織の削除予定日", () => {
     expect(early.text).toContain("削除します");
     expect(early.tone).toBe("notice-warn");
     expect(billingNotice(base, true, Date.parse("2026-12-10T00:00:00Z"))!.tone).toBe("notice-danger");
+  });
+  it("最後の予告が遅れたら、画面の日付と残り日数もメールに書いた日付に合わせる", () => {
+    const now = Date.parse("2026-12-27T00:00:00Z"); // 停止から87日後
+    const late = { ...base, org_retention_notices: [
+      { stage: "30d", due_at: "2026-12-30T00:00:00Z", notified_at: "2026-11-30T00:00:00Z" },
+      { stage: "7d", due_at: "2027-01-03T00:00:00Z", notified_at: "2026-12-27T00:00:00Z" },
+    ] };
+    expect(orgDeletionDue(late, now)).toEqual({ at: "2027-01-03T00:00:00Z" });
+    expect(billingNotice(late, true, now)!.text).toContain("（あと7日）");
+    expect(billingNotice(late, true, now)!.text).not.toContain("12/30");
+    expect(billingNotice(late, true, Date.parse("2027-01-04T00:00:00Z"))!.text).toContain("まもなく");
+  });
+  it("最後の予告を送る前に7日を切ったら日付を出さず、送信から少なくとも7日後と案内する", () => {
+    const unsent = { ...base, org_retention_notices: [{ stage: "7d", due_at: "2026-12-30T00:00:00Z", notified_at: null }] };
+    for (const at of ["2026-12-24T00:00:00Z", "2027-02-01T00:00:00Z"]) { // 期限の6日前と、期限を過ぎたあと
+      const n = billingNotice(unsent, true, Date.parse(at))!;
+      expect(n.text).toContain("予告メールの送信から少なくとも7日後");
+      expect(n.text).not.toContain("まもなく");
+      expect(n.tone).toBe("notice-danger");
+    }
+    expect(orgDeletionDue(unsent, Date.parse("2026-12-20T00:00:00Z"))).toEqual({ at: "2026-12-30T00:00:00.000Z" });
   });
   it("削除を始めた組織には、申し込みで再開できるとは書かない", () => {
     const n = billingNotice({ ...base, purge_started_at: "2026-12-31T00:00:00Z" }, true, Date.parse("2026-12-31T01:00:00Z"))!;
