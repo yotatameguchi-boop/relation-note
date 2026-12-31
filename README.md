@@ -212,7 +212,22 @@ Vercel の環境変数 `MAIL_SENDING_CONFIGURED=1` を入れると画面の送�
 - 監視：最後のバックアップから48時間を過ぎると `/api/health` が `backup_stale` を返し、`monitor` が Issue を立てる（一度も記録がないうちは知らせない）
 - 試験：`scripts/restore-test.sh <バックアップ（.tar.gz.enc）>`（照合・復号してから、本番と同じ版で空の Supabase を手元に立てて復元し、件数・RLS・ファイルのハッシュ・ログインを確認）
 - 無料枠には Supabase 側の自動バックアップがない。有料プラン（Pro）にすれば毎日の自動バックアップが加わる（手元の暗号化バックアップは続ける）
-- 本番の障害で新しいプロジェクトへ戻す場合：新しいプロジェクトに `roles.sql` → `schema.sql` → `select pgmq.create('jobs')` → `set session_replication_role = replica` で `data.sql`（`restore-test.sh` と同じ順）。続けて `storage-sync.mjs upload`、マイグレーション履歴の `supabase migration repair`、pg_cron の予定と Vault の秘密の再設定、外部連携の再連携、Vercel の接続先の切り替え
+### 復元時の実行権限・閲覧権限
+
+Supabase の新規 DB では作成時に API ロールへ権限が付く。ダンプの GRANT だけでは余分な権限が残るため、空の移行先で `scripts/lib/restore-defaults.sql` を **schema.sql より先に** 実行する。既存の稼働 DB には実行しない。
+
+- `backup.sh` は public の関数、テーブル類、シーケンスについて anon・authenticated・service_role の実効権限を `public-access.tsv` に保存する。取得中は DDL や権限の変更を止める。
+- `restore-test.sh` は schema.sql と同じトランザクションで権限を双方向に照合する。過不足があればデータ投入前にロールバックする。先に実行する roles.sql は別処理。列単位の権限・付与権・他ロール・RLS ポリシーの内容はこの比較の対象外。
+- 旧バックアップには比較元がなく自動復元を停止する。更新後すぐに再取得・復元試験を行う。旧版しかない場合は、取得当時と同じ移行履歴・権限設定を別の隔離 DB に再現し、下記のコマンドで比較元を作る。設定を確認できない場合は公開しない。復元先自身から比較元を作らない。
+
+```sh
+psql "$REFERENCE_DB_URL" -Xq -v ON_ERROR_STOP=1 -f scripts/lib/public-access.sql \
+  -c "COPY (SELECT * FROM pg_temp.public_access) TO STDOUT" > public-access.tsv
+```
+
+本番障害時は新規プロジェクトへのアクセスを遮断してから roles.sql を適用する。`restore-test.sh` の対象テーブル一覧作成、データの整形、権限初期化からデータ投入までの psql 一括実行を同じ順で行う。権限一致と件数を確認し、Storage の upload・verify、移行履歴の修復、Vault・外部連携・定期処理の再設定、ログインと RLS の確認を経て Vercel の接続先を切り替える。
+
+回帰確認はテストデータだけのローカル DB で `SOURCE=local scripts/backup.sh <専用の保存先>` を実行し、複製した暗号化ファイルを `scripts/restore-test.sh <複製> .env.local` に渡す。異常系は隔離した平文コピーの public-access.tsv から1行を除き、同じ試験が権限不一致で止まることを確認する。
 - 結果：`eval/reports/operations-readiness.md`
 
 ## 削除とデータの保存期間

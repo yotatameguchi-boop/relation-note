@@ -7,7 +7,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LOGIN_ENV="${2:-.env.remote}"
-WORK="${RESTORE_WORKDIR:-$(mktemp -d -t npo-crm-restore)}"
+WORK="${RESTORE_WORKDIR:-$(mktemp -d "${TMPDIR:-/tmp}/npo-crm-restore.XXXXXXXX")}"
 t0=$(date +%s)
 step() { echo "[$(( $(date +%s) - t0 ))s] $*"; }
 
@@ -22,6 +22,11 @@ if [ -f "$1" ]; then
   trap 'rm -rf "$WORK/backup"' EXIT
 else
   SRC="$(cd "$1" && pwd)"
+fi
+
+if [ ! -s "$SRC/public-access.tsv" ]; then
+  echo "実効権限の記録がありません。旧バックアップの復旧は README を確認してください。" >&2
+  exit 1
 fi
 
 step "復元先を起動（$WORK）"
@@ -48,11 +53,16 @@ grep -oE '^CREATE TABLE IF NOT EXISTS "[^"]+"\."[^"]+"' "$SRC/schema.sql" | sed 
 echo "pgmq.q_jobs
 pgmq.a_jobs" >> "$WORK/target-tables.txt"
 python3 scripts/filter-data-dump.py "$SRC/data.sql" "$WORK/target-tables.txt" > "$WORK/data.sql"
-PGOPTIONS="-c client_min_messages=error" psql "$DB_URL" -q -v ON_ERROR_STOP=1 --single-transaction \
+PGOPTIONS="-c client_min_messages=error" psql "$DB_URL" -Xq -v ON_ERROR_STOP=1 --single-transaction \
   -c "set statement_timeout = 0" \
+  -f scripts/lib/restore-defaults.sql \
   -f "$SRC/schema.sql" \
+  -f scripts/lib/public-access.sql \
+  -c "CREATE TEMP TABLE expected_access AS TABLE pg_temp.public_access WITH NO DATA" \
+  -c "COPY pg_temp.expected_access FROM STDIN" \
+  -f scripts/lib/verify-access.sql \
   -c "select pgmq.create('jobs')" \
-  -c "set session_replication_role = replica" -f "$WORK/data.sql" >/dev/null
+  -c "set session_replication_role = replica" -f "$WORK/data.sql" < "$SRC/public-access.tsv" >/dev/null
 t_db=$(date +%s)
 
 step "件数を比べる"
